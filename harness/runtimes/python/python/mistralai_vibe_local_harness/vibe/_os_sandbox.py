@@ -9,6 +9,7 @@ through which network traffic may leave the machine.
 from __future__ import annotations
 
 import asyncio
+import atexit
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import fnmatch
@@ -405,20 +406,38 @@ async def _pipe_stream(
             pass
 
 
-def _sandbox_socket_dir() -> str:
-    path = Path(tempfile.gettempdir()) / f"vibe-os-sandbox-{os.getuid()}-{os.getpid()}"
+_SANDBOX_STATE_DIRS: set[Path] = set()
+
+
+def _cleanup_sandbox_state_dirs() -> None:
+    for path in _SANDBOX_STATE_DIRS:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _sandbox_state_dir(kind: str) -> str:
+    path = (
+        Path(tempfile.gettempdir())
+        / f"vibe-os-sandbox-{kind}-{os.getuid()}-{os.getpid()}"
+    )
     path.mkdir(mode=0o700, exist_ok=True)
     try:
         path.chmod(0o700)
     except OSError:
         pass
+    if not _SANDBOX_STATE_DIRS:
+        atexit.register(_cleanup_sandbox_state_dirs)
+    _SANDBOX_STATE_DIRS.add(path)
     return str(path)
+
+
+def _sandbox_socket_dir() -> str:
+    return _sandbox_state_dir("proxy")
 
 
 def _linux_env_file(env: Mapping[str, str]) -> Path:
     payload = json.dumps(dict(env), sort_keys=True, separators=(",", ":")).encode()
     digest = hashlib.sha256(payload).hexdigest()
-    directory = Path(_sandbox_socket_dir())
+    directory = Path(_sandbox_state_dir("env"))
     path = directory / f"env-{digest}.json"
     fd, temporary = tempfile.mkstemp(dir=directory, prefix=".env-")
     try:
@@ -713,7 +732,7 @@ def _bubblewrap_argv(
         _append_bind(args, Path("/etc") / filename)
     _append_bind(args, Path("/etc/ssl"))
     args.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
-    args.extend(["--ro-bind", str(env_file), "/tmp/vibe-sandbox-env.json"])
+    args.extend(["--ro-bind", str(env_file), "/run/vibe-sandbox-env.json"])
     for root in workspace_roots:
         _append_bind(args, root, writable=True)
     for path in writable_paths:
@@ -809,7 +828,7 @@ if bridge_enabled:
     listener.bind(("127.0.0.1", port))
     listener.listen()
     listener.settimeout(0.2)
-with open("/tmp/vibe-sandbox-env.json", encoding="utf-8") as env_file:
+with open("/run/vibe-sandbox-env.json", encoding="utf-8") as env_file:
     child_env = json.load(env_file)
 child = subprocess.Popen(argv, env=child_env)
 

@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import fnmatch
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from mistralai_vibe_local_harness.vibe._ssl import (
     ClientCertificate,
@@ -69,6 +70,9 @@ _PROXY_ENV_NAMES = (
 )
 _NO_PROXY_NAMES = ("NO_PROXY", "no_proxy")
 _LINUX_INNER_PROXY_PORT = 46357
+_BACKSLASH = ord("\\")
+_QUOTE = ord('"')
+_COMMA = ord(",")
 _VALIDATED_PLATFORMS: set[str] = set()
 
 
@@ -310,6 +314,34 @@ def _proxy_url(value: str) -> tuple[str, str, int, bool, str]:
     return parsed.hostname, userinfo, port, parsed.scheme == "https", parsed.path
 
 
+def _digest_fields(value: bytes) -> dict[bytes, bytes]:
+    parts: list[bytes] = []
+    start = 0
+    quoted = False
+    escaped = False
+    for index, byte in enumerate(value):
+        if escaped:
+            escaped = False
+        elif byte == _BACKSLASH and quoted:
+            escaped = True
+        elif byte == _QUOTE:
+            quoted = not quoted
+        elif byte == _COMMA and not quoted:
+            parts.append(value[start:index])
+            start = index + 1
+    parts.append(value[start:])
+    fields: dict[bytes, bytes] = {}
+    for part in parts:
+        name, separator, raw = part.strip().partition(b"=")
+        if not separator:
+            continue
+        raw = raw.strip()
+        if raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = raw[1:-1]
+        fields[name.lower()] = raw
+    return fields
+
+
 class _ProxyBridge:
     def __init__(
         self,
@@ -332,18 +364,13 @@ class _ProxyBridge:
         self._userinfo = userinfo
         self._local_user = "vibe-sandbox"
         self._local_password = secrets.token_urlsafe(24)
+        self._local_digest_nonce = secrets.token_hex(16)
         self._local_authorization = (
             "Basic "
             + base64.b64encode(
                 f"{self._local_user}:{self._local_password}".encode()
             ).decode()
         )
-        self._upstream_authorization = ""
-        if userinfo:
-            credentials = unquote(userinfo[:-1]).encode()
-            self._upstream_authorization = (
-                "Basic " + base64.b64encode(credentials).decode()
-            )
         self._tcp_server: asyncio.AbstractServer | None = None
         self._unix_server: asyncio.AbstractServer | None = None
         self.endpoints: SandboxNetworkEndpoints | None = None
@@ -366,18 +393,67 @@ class _ProxyBridge:
             tcp_port = tcp.sockets[0].getsockname()[1]
         self._tcp_server = tcp
         self._unix_server = unix
+        userinfo = self._userinfo or f"{self._local_user}:{self._local_password}@"
         self.endpoints = SandboxNetworkEndpoints(
             tcp_port=tcp_port,
             unix_socket=socket_path,
             client_url=urlunsplit((
                 "http",
-                f"{self._local_user}:{self._local_password}@127.0.0.1:{tcp_port}",
+                f"{userinfo}127.0.0.1:{tcp_port}",
                 "",
                 "",
                 "",
             )),
         )
         return self.endpoints
+
+    def _valid_local_credentials(self, value: bytes, request_line: bytes) -> bool:
+        scheme, separator, proof = value.partition(b" ")
+        if not separator:
+            return False
+        if scheme.lower() == b"basic":
+            expected = self._local_authorization.partition(" ")[2].encode()
+            return hmac.compare_digest(proof, expected)
+        if scheme.lower() != b"digest":
+            return False
+        request_parts = request_line.split(b" ")
+        if len(request_parts) <= 1:
+            return False
+        fields = _digest_fields(proof)
+        username = fields.get(b"username")
+        realm = fields.get(b"realm")
+        nonce = fields.get(b"nonce")
+        uri = fields.get(b"uri")
+        response = fields.get(b"response")
+        if (
+            username != self._local_user.encode()
+            or realm != b"vibe-sandbox"
+            or nonce != self._local_digest_nonce.encode()
+            or uri != request_parts[1]
+            or response is None
+        ):
+            return False
+        ha1 = hashlib.md5(
+            f"{self._local_user}:vibe-sandbox:{self._local_password}".encode(),
+            usedforsecurity=False,
+        ).hexdigest()
+        ha2 = hashlib.md5(
+            request_parts[0] + b":" + uri, usedforsecurity=False
+        ).hexdigest()
+        qop = fields.get(b"qop")
+        if qop:
+            material = ":".join((
+                ha1,
+                self._local_digest_nonce,
+                (fields.get(b"nc") or b"").decode(errors="ignore"),
+                (fields.get(b"cnonce") or b"").decode(errors="ignore"),
+                qop.decode(errors="ignore"),
+                ha2,
+            ))
+        else:
+            material = f"{ha1}:{self._local_digest_nonce}:{ha2}"
+        expected = hashlib.md5(material.encode(), usedforsecurity=False).hexdigest()
+        return hmac.compare_digest(response.decode(errors="ignore"), expected)
 
     def _rewrite_proxy_head(self, head: bytes) -> bytes | None:
         lines = head[:-4].split(b"\r\n")
@@ -391,18 +467,15 @@ class _ProxyBridge:
                 return None
             if name.lower() == b"proxy-authorization":
                 credentials.append(value.strip())
+            elif name.lower() in {b"connection", b"proxy-connection"}:
+                continue
             else:
                 kept.append(line)
         if len(credentials) != 1:
             return None
-        scheme, separator, token = credentials[0].partition(b" ")
-        expected = self._local_authorization.partition(" ")[2].encode()
-        if not separator or scheme.lower() != b"basic" or token != expected:
+        if not self._valid_local_credentials(credentials[0], lines[0]):
             return None
-        if self._upstream_authorization:
-            kept.append(
-                b"Proxy-Authorization: " + self._upstream_authorization.encode()
-            )
+        kept.append(b"Connection: close")
         return b"\r\n".join([lines[0], *kept]) + b"\r\n\r\n"
 
     async def _forward(
@@ -414,12 +487,18 @@ class _ProxyBridge:
             client_writer.close()
             await client_writer.wait_closed()
             return
-        rewritten = self._rewrite_proxy_head(head)
+        if self._userinfo:
+            rewritten = head
+        else:
+            rewritten = self._rewrite_proxy_head(head)
         if rewritten is None:
             client_writer.write(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n"
                 b'Proxy-Authenticate: Basic realm="vibe-sandbox"\r\n'
-                b"Content-Length: 0\r\n\r\n"
+                + b'Proxy-Authenticate: Digest realm="vibe-sandbox", nonce="'
+                + self._local_digest_nonce.encode()
+                + b'", algorithm=MD5, qop="auth"\r\n'
+                + b"Content-Length: 0\r\n\r\n"
             )
             await client_writer.drain()
             client_writer.close()

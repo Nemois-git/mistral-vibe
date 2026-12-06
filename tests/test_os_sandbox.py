@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import re
 import socket
@@ -87,7 +88,7 @@ def test_proxy_bridge_uses_the_runtime_tls_policy(monkeypatch) -> None:
 
 def test_proxy_bridge_rewrites_only_authenticated_client_credentials() -> None:
     bridge = os_sandbox._ProxyBridge(
-        "http://user:pass@proxy.example:8080",
+        "http://proxy.example:8080",
         use_system_trust_store=False,
         client_certificate=None,
     )
@@ -103,8 +104,43 @@ def test_proxy_bridge_rewrites_only_authenticated_client_credentials() -> None:
 
     assert rewritten is not None
     assert bridge._local_authorization.encode() not in rewritten
-    assert b"Proxy-Authorization: Basic dXNlcjpwYXNz" in rewritten
+    assert b"Proxy-Authorization:" not in rewritten
+    assert b"Connection: close" in rewritten
     assert bridge._rewrite_proxy_head(head.replace(b"Basic ", b"Basic x", 1)) is None
+
+
+def test_proxy_bridge_accepts_digest_for_its_local_capability() -> None:
+    bridge = os_sandbox._ProxyBridge(
+        "http://proxy.example:8080",
+        use_system_trust_store=False,
+        client_certificate=None,
+    )
+    ha1 = hashlib.md5(
+        f"{bridge._local_user}:vibe-sandbox:{bridge._local_password}".encode(),
+        usedforsecurity=False,
+    ).hexdigest()
+    ha2 = hashlib.md5(b"CONNECT:example.test:443", usedforsecurity=False).hexdigest()
+    material = f"{ha1}:{bridge._local_digest_nonce}:00000001:clientnonce:auth:{ha2}"
+    response = hashlib.md5(material.encode(), usedforsecurity=False).hexdigest()
+    credentials = (
+        f'Digest username="{bridge._local_user}", realm="vibe-sandbox", '
+        f'nonce="{bridge._local_digest_nonce}", uri="example.test:443", '
+        f'response="{response}", qop=auth, nc=00000001, cnonce="clientnonce"'
+    ).encode()
+
+    assert bridge._valid_local_credentials(
+        credentials, b"CONNECT example.test:443 HTTP/1.1"
+    )
+
+
+def test_proxy_bridge_reuses_upstream_credentials_as_the_local_capability() -> None:
+    bridge = os_sandbox._ProxyBridge(
+        "http://user:pass@proxy.example:8080",
+        use_system_trust_store=False,
+        client_certificate=None,
+    )
+
+    assert bridge._userinfo == "user:pass@"
 
 
 @pytest.mark.asyncio

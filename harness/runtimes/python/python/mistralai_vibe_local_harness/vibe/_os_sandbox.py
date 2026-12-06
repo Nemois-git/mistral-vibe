@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -261,7 +262,7 @@ def _linux_invocation(
             writable_files=policy.writable_files,
             hidden_patterns=policy.hidden_patterns,
             unix_socket=unix_socket,
-            env=env,
+            env_file=_linux_env_file(env),
             cwd=cwd,
         ),
         env,
@@ -411,6 +412,25 @@ def _sandbox_socket_dir() -> str:
     except OSError:
         pass
     return str(path)
+
+
+def _linux_env_file(env: Mapping[str, str]) -> Path:
+    payload = json.dumps(dict(env), sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    directory = Path(_sandbox_socket_dir())
+    path = directory / f"env-{digest}.json"
+    fd, temporary = tempfile.mkstemp(dir=directory, prefix=".env-")
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(payload)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+    return path
 
 
 _BRIDGES: dict[tuple[object, str, bool, object], _ProxyBridge] = {}
@@ -633,7 +653,7 @@ def _bubblewrap_argv(
     writable_files: Sequence[str],
     hidden_patterns: Sequence[str],
     unix_socket: str,
-    env: Mapping[str, str],
+    env_file: Path,
     cwd: Path,
 ) -> list[str]:
     args = [
@@ -648,8 +668,6 @@ def _bubblewrap_argv(
         "--unshare-uts",
         "--clearenv",
     ]
-    for name, value in env.items():
-        args.extend(["--setenv", name, value])
     system_roots = [
         Path(root)
         for root in ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/opt", "/nix")
@@ -672,6 +690,7 @@ def _bubblewrap_argv(
         _append_bind(args, Path("/etc") / filename)
     _append_bind(args, Path("/etc/ssl"))
     args.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+    args.extend(["--ro-bind", str(env_file), "/tmp/vibe-sandbox-env.json"])
     for root in workspace_roots:
         _append_bind(args, root, writable=True)
     for path in writable_paths:
@@ -760,7 +779,9 @@ if bridge_enabled:
     listener.bind(("127.0.0.1", port))
     listener.listen()
     listener.settimeout(0.2)
-child = subprocess.Popen(argv)
+with open("/tmp/vibe-sandbox-env.json", encoding="utf-8") as env_file:
+    child_env = json.load(env_file)
+child = subprocess.Popen(argv, env=child_env)
 
 def forward_signal(signum, _frame):
     if child.poll() is None:

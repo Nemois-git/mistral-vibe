@@ -136,12 +136,16 @@ async def test_linux_invocation_uses_network_namespace_and_fail_closed_globs(
         ["/bin/sh", "-c", "true"],
         workspace_roots=(tmp_path,),
         cwd=tmp_path,
-        env={},
+        env={"API_KEY": "secret"},
         policy=CommandSandboxPolicy(),
     )
 
     assert argv[0] == "/usr/bin/bwrap"
     assert "--unshare-net" in argv
+    assert "--setenv" not in argv
+    assert "secret" not in argv
+    env_bind = argv.index("/tmp/vibe-sandbox-env.json")
+    assert Path(argv[env_bind - 1]).read_text().find("secret") >= 0
     # Even without a proxy the inner bootstrap runs so loopback is up for
     # localhost-only integration tests inside the fresh network namespace.
     assert argv[-1] == "0"

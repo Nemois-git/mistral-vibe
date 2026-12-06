@@ -64,6 +64,15 @@ class ToolPolicyRules:
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
     push_hold: PushHold | None = None
+    explicit_ask: bool = False
+    """Whether a host rule needs semantic review rather than sandbox-backed
+    automatic approval for this call."""
+    os_sandboxed: bool = False
+    """Whether a shell command runs inside the host's OS-enforced sandbox."""
+    sandbox_network_open: bool = False
+    """Whether that sandbox offers the command a network route. A closed network
+    is what lets the sandbox itself answer for routine commands; an open proxy
+    is not a domain policy, so those commands still need the risk classifier."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +107,27 @@ class ToolPolicyAskUser:
 
 
 type ToolPolicyDecision = ToolPolicyAllow | ToolPolicyDeny | ToolPolicyAskUser
+
+
+def sandboxed_command_auto_allows(
+    tool_name: str,
+    *,
+    explicit_ask: bool,
+    os_sandboxed: bool,
+    sandbox_network_open: bool,
+) -> bool:
+    """Whether the OS sandbox is evidence enough to skip the risk classifier.
+
+    Only shell commands run inside it. The closed-network requirement is
+    deliberate: the proxy bridge mediates connectivity but does not judge
+    domains, so an open network still needs semantic review.
+    """
+    return (
+        tool_name in {"file_system.bash", "process.start"}
+        and not explicit_ask
+        and os_sandboxed
+        and not sandbox_network_open
+    )
 
 
 @dataclass(frozen=True, slots=True)

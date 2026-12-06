@@ -63,6 +63,9 @@ class LocalToolPolicy:
                 shell_read_allowlisted=rules.shell_read_allowlisted,
                 secret_dump=rules.secret_dump,
                 powershell=rules.powershell,
+                explicit_ask=rules.explicit_ask,
+                os_sandboxed=rules.os_sandboxed,
+                sandbox_network_open=rules.sandbox_network_open,
                 push_hold=(
                     PushHold(rules.push_hold.reason, rules.push_hold.can_remember)
                     if rules.push_hold is not None

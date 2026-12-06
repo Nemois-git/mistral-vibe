@@ -151,6 +151,7 @@ from mistralai_vibe_local_harness.vibe._tool_policy import (
     ToolPolicyRules,
     ToolPolicySettlement,
     call_key,
+    sandboxed_command_auto_allows,
 )
 
 logger = logging.getLogger(__name__)
@@ -283,7 +284,9 @@ type PromptSource = Literal[
     "plain_ask",
     "hook",
 ]
-type AutoRunReason = Literal["allowlist", "session_grant_matched", "classifier_allow"]
+type AutoRunReason = Literal[
+    "allowlist", "session_grant_matched", "classifier_allow", "os_sandbox_allow"
+]
 type ApprovalReason = (
     PromptSource
     | AutoRunReason
@@ -2036,6 +2039,66 @@ class _LocalActionState:
                 )
                 return None
 
+    async def _command_sandbox_facts(self, tool_name: str) -> tuple[bool, bool]:
+        """Whether this shell command will be OS-sandboxed, and whether its network is open."""
+        if (
+            tool_name not in _SHELL_COMMAND_TOOLS
+            or self._config.command_sandbox is None
+            or self._config.command_environment != "unix"
+        ):
+            return False, False
+        try:
+            policy = await asyncio.to_thread(self._config.command_sandbox)
+        except Exception:
+            logger.warning(
+                "Smart approve sandbox policy failed; treating network as open",
+                exc_info=True,
+            )
+            return True, True
+        return True, policy.proxy_url is not None
+
+    def _allow_session_grant(
+        self, action: GatedToolAction, tool_name: str, *, exact_grant: bool
+    ) -> None:
+        self._publish_gate(
+            action,
+            "session_grant_matched",
+            grant_scope_kind="exact_call" if exact_grant else "tool",
+        )
+        self._emit_classification(
+            action,
+            tool_name=tool_name,
+            verdict="allow",
+            tier=ClassificationTier.SESSION,
+            reason="",
+            outcome=_AUTO_APPROVED,
+        )
+        self._record_approval_meta(action.action_id, "execute", "always", "smart")
+        self._smart_proceed(action.action_id, "Approved earlier this session")
+
+    def _auto_allow_sandboxed(
+        self,
+        action: GatedToolAction,
+        tool_name: str,
+        guarded: str | None,
+        explicit_ask: bool,
+        sandbox_facts: tuple[bool, bool],
+    ) -> bool:
+        sandboxed, sandbox_network_open = sandbox_facts
+        if guarded is not None or not sandboxed_command_auto_allows(
+            tool_name,
+            explicit_ask=explicit_ask,
+            os_sandboxed=sandboxed,
+            sandbox_network_open=sandbox_network_open,
+        ):
+            return False
+        self._publish_gate(action, "os_sandbox_allow")
+        self._record_approval_meta(action.action_id, "execute", "always", "smart")
+        self._smart_proceed(
+            action.action_id, "Auto-approved: contained by the OS sandbox"
+        )
+        return True
+
     async def _classify_gate(self, action: GatedToolAction) -> RustEvent | None:  # noqa: PLR0911 - one return per gate verdict
         """Gate a builtin or provided call through the smart-approve risk classifier.
 
@@ -2080,8 +2143,16 @@ class _LocalActionState:
             )
         tool_name = gated_tool_name(action)
         guard = self._guard(tool_name, action.call.arguments, outcome)
+        sandboxed, sandbox_network_open = await self._command_sandbox_facts(tool_name)
         if (policy := self._config.tool_policy) is not None:
-            return await self._policy_gate(action, policy, outcome, guard)
+            return await self._policy_gate(
+                action,
+                policy,
+                outcome,
+                guard,
+                os_sandboxed=sandboxed,
+                sandbox_network_open=sandbox_network_open,
+            )
         if outcome.decision == "allow" and guard is not None:
             return await self._guarded_allow(action, outcome, guard)
         guarded = guard.reason if guard is not None else None
@@ -2113,21 +2184,18 @@ class _LocalActionState:
 
         exact_grant = self._remembers_call(outcome, guard)
         if exact_grant or self._remembers_tool(action, outcome, guard):
-            self._publish_gate(
-                action,
-                "session_grant_matched",
-                grant_scope_kind="exact_call" if exact_grant else "tool",
+            self._allow_session_grant(
+                action, request.tool_name, exact_grant=exact_grant
             )
-            self._emit_classification(
-                action,
-                tool_name=request.tool_name,
-                verdict="allow",
-                tier=ClassificationTier.SESSION,
-                reason="",
-                outcome=_AUTO_APPROVED,
-            )
-            self._record_approval_meta(action.action_id, "execute", "always", "smart")
-            self._smart_proceed(action.action_id, "Approved earlier this session")
+            return None
+
+        if self._auto_allow_sandboxed(
+            action,
+            tool_name,
+            guarded,
+            outcome.explicit_ask,
+            (sandboxed, sandbox_network_open),
+        ):
             return None
 
         result = await classify_tool_call(
@@ -2438,6 +2506,9 @@ class _LocalActionState:
         policy: ToolPolicy,
         outcome: PermissionOutcome,
         guard: _Guard | None,
+        *,
+        os_sandboxed: bool,
+        sandbox_network_open: bool,
     ) -> RustEvent | None:
         """Let the Host's ``tool_policy`` decide a ``classify`` call.
 
@@ -2475,6 +2546,9 @@ class _LocalActionState:
             secret_dump=outcome.secret_dump,
             powershell=outcome.powershell,
             push_hold=outcome.push_hold,
+            explicit_ask=outcome.explicit_ask,
+            os_sandboxed=os_sandboxed,
+            sandbox_network_open=sandbox_network_open,
         )
         call = ToolPolicyCall(
             session_id=self._session_id,
@@ -2511,6 +2585,13 @@ class _LocalActionState:
                     )
                 elif outcome.decision == "allow":
                     self._publish_host_allow(action, outcome)
+                elif sandboxed_command_auto_allows(
+                    tool_name,
+                    explicit_ask=outcome.explicit_ask,
+                    os_sandboxed=os_sandboxed,
+                    sandbox_network_open=sandbox_network_open,
+                ):
+                    self._publish_gate(action, "os_sandbox_allow")
                 else:
                     self._publish_gate(action, "classifier_allow")
                 self._record_approval_meta(

@@ -16950,6 +16950,13 @@ def test_shell_telemetry_names_the_drive_spellings_a_command_uses(
             "classifier_deny",
             None,
         ),
+        (
+            _gate_event("os_sandbox_allow", action_id="1"),
+            "always",
+            "smart",
+            "os_sandbox_allow",
+            None,
+        ),
         (None, "always", "config", "tool_policy", None),
         (None, "always", "smart", "tool_policy", None),
         (None, "always", "bypass", "bypass", None),

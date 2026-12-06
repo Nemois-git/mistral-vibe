@@ -84,6 +84,13 @@ class RuleOutcome:
     powershell: bool = False
     """The shell line is PowerShell, which main's whole-line scan cannot read."""
     push_hold: PushHold | None = None
+    explicit_ask: bool = False
+    """Whether a host rule needs semantic review rather than sandbox-backed
+    automatic approval for this call."""
+    os_sandboxed: bool = False
+    """Whether a shell command runs inside the host's OS-enforced sandbox."""
+    sandbox_network_open: bool = False
+    """Whether that sandbox offers the command a network route."""
 
 
 @dataclass(frozen=True, slots=True)

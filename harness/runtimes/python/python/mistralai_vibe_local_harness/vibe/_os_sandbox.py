@@ -19,6 +19,7 @@ from pathlib import Path
 import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -633,6 +634,28 @@ def _bind_writable_grant(args: list[str], path: Path) -> None:
     _append_bind(args, path, writable=True)
 
 
+def _unix_socket_paths(roots: Sequence[Path]) -> list[Path]:
+    sockets: list[Path] = []
+    for root in roots:
+        try:
+            if stat.S_ISSOCK(root.lstat().st_mode):
+                sockets.append(root)
+                continue
+        except OSError:
+            continue
+        if not root.is_dir():
+            continue
+        for directory, _subdirectories, filenames in os.walk(root, followlinks=False):
+            for filename in filenames:
+                path = Path(directory) / filename
+                try:
+                    if stat.S_ISSOCK(path.lstat().st_mode):
+                        sockets.append(path)
+                except OSError:
+                    continue
+    return sockets
+
+
 def _bind_hidden_path(args: list[str], path: Path) -> None:
     try:
         if path.is_dir():
@@ -700,6 +723,13 @@ def _bubblewrap_argv(
     hidden = _literal_hidden_paths(hidden_patterns, workspace=workspace_roots[0])
     for path in hidden:
         _bind_hidden_path(args, path)
+    socket_roots = (
+        *workspace_roots,
+        *(Path(path).expanduser() for path in writable_paths),
+        *(Path(path).expanduser() for path in writable_files),
+    )
+    for path in _unix_socket_paths(socket_roots):
+        args.extend(["--ro-bind", "/dev/null", str(path)])
     if unix_socket:
         socket_directory = str(Path(unix_socket).parent)
         args.extend(["--ro-bind", socket_directory, socket_directory])

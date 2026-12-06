@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import socket
 import ssl
 import sys
 from types import SimpleNamespace
@@ -213,6 +214,33 @@ async def test_linux_launch_does_not_recreate_a_deleted_writable_grant(
     )
 
     assert not deleted.exists()
+
+
+@pytest.mark.asyncio
+async def test_linux_workspace_unix_sockets_are_hidden(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os_sandbox, "validate_command_sandbox_host", lambda: None)
+    monkeypatch.setattr(os_sandbox.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    socket_path = tmp_path / "service.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        monkeypatch.chdir(tmp_path)
+        server.bind("service.sock")
+
+        argv, _env = await prepare_sandboxed_invocation(
+            ["/bin/sh", "-c", "true"],
+            workspace_roots=(tmp_path,),
+            cwd=tmp_path,
+            env={},
+            policy=CommandSandboxPolicy(),
+        )
+    finally:
+        server.close()
+
+    mask = argv.index(str(socket_path))
+    assert argv[mask - 2 : mask] == ["--ro-bind", "/dev/null"]
 
 
 def test_frozen_linux_bootstrap_uses_the_internal_acp_helper(monkeypatch) -> None:

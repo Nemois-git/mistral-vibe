@@ -235,3 +235,329 @@ async def _network_bridge(
         return await bridge.start(unix_socket=unix_socket)
 
 
+def _sb_quote(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _sb_regex_quote(value: str) -> str:
+    # SBPL regex literals are raw strings: doubling backslashes would make them
+    # part of the regex rather than quote the next regex metacharacter.
+    return value.replace('"', '\\"')
+
+
+def _seatbelt_filter(pattern: str, *, base: Path) -> str:
+    path = Path(pattern).expanduser()
+    if not path.is_absolute():
+        path = base / path
+    text = str(path)
+    if any(char in pattern for char in "*?["):
+        regex = _glob_regex(text)
+        return f'(regex #"{_sb_regex_quote(regex)}")'
+    try:
+        resolved = str(path.resolve())
+        if path.is_dir() or pattern.endswith(("/", os.sep)):
+            return f'(subpath "{_sb_quote(resolved)}")'
+    except OSError:
+        pass
+    return f'(literal "{_sb_quote(str(path.resolve()))}")'
+
+
+def _glob_regex(pattern: str) -> str:
+    translated = fnmatch.translate(pattern)
+    # fnmatch wraps Python regexes as ``(?s:...)\Z``; SBPL regexes need
+    # neither the flag wrapper nor Python's absolute-end spelling.
+    inner = translated[4:-3] if translated.startswith("(?s:") else translated
+    return "^" + inner + "$"
+
+
+def _ancestor_metadata_rules(path: Path) -> list[str]:
+    resolved = path.expanduser().resolve()
+    return [
+        f'(allow file-read-metadata (literal "{_sb_quote(str(parent))}"))'
+        for parent in resolved.parents
+        if parent != parent.parent
+    ]
+
+
+def _seatbelt_profile(
+    *,
+    workspace_roots: Sequence[Path],
+    writable_paths: Sequence[str],
+    writable_files: Sequence[str],
+    hidden_patterns: Sequence[str],
+    network_port: int | None,
+    temporary_root: Path,
+) -> str:
+    system_reads = [
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/private/etc",
+        "/etc",
+        "/dev",
+    ]
+    writable = [
+        *(str(root) for root in workspace_roots),
+        *(str(Path(path)) for path in writable_paths),
+    ]
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        "(allow process-exec)",
+        "(allow process-fork)",
+        "(allow signal (target same-sandbox))",
+        "(allow sysctl-read)",
+        '(allow file-read* (literal "/"))',
+        '(allow file-read* (literal "/var"))',
+    ]
+    lines.extend(_ancestor_metadata_rules(temporary_root))
+    for root in writable:
+        lines.extend(_ancestor_metadata_rules(Path(root)))
+    for filename in writable_files:
+        lines.extend(_ancestor_metadata_rules(Path(filename)))
+    for root in system_reads:
+        lines.append(f'(allow file-read* (subpath "{_sb_quote(root)}"))')
+    for root in writable:
+        resolved = str(Path(root).expanduser().resolve())
+        lines.append(
+            f'(allow file-read* file-write* (subpath "{_sb_quote(resolved)}"))'
+        )
+    for filename in writable_files:
+        resolved = str(Path(filename).expanduser().resolve())
+        lines.append(
+            f'(allow file-read* file-write* (literal "{_sb_quote(resolved)}"))'
+        )
+    lines.extend([
+        '(allow file-read* file-write* (literal "/dev/null"))',
+        f'(allow file-read* file-write* (subpath "{_sb_quote(str(temporary_root))}"))',
+    ])
+    for pattern in hidden_patterns:
+        hidden = _seatbelt_filter(pattern, base=workspace_roots[0])
+        lines.append(f"(deny file-read* file-write* {hidden})")
+    if network_port is not None:
+        lines.append(
+            f'(allow network-outbound (remote tcp "localhost:{network_port}"))'
+        )
+    return "\n".join(lines)
+
+
+def _linux_inner_argv(
+    argv: Sequence[str], *, bridge_enabled: bool, unix_socket: str
+) -> list[str]:
+    if not bridge_enabled:
+        return list(argv)
+    return [
+        str(Path(sys.executable).resolve()),
+        "-c",
+        _LINUX_FORWARDER,
+        unix_socket,
+        str(_LINUX_INNER_PROXY_PORT),
+        json.dumps(list(argv)),
+    ]
+
+
+def _append_bind(args: list[str], source: Path, *, writable: bool = False) -> None:
+    try:
+        if source.is_symlink():
+            target = os.readlink(source)
+            args.extend(["--symlink", target, str(source)])
+            return
+        if not source.exists():
+            return
+    except OSError:
+        return
+    args.extend(["--bind" if writable else "--ro-bind", str(source), str(source)])
+
+
+def _literal_hidden_paths(
+    patterns: Sequence[str], *, workspace: Path
+) -> tuple[Path, ...]:
+    paths: list[Path] = []
+    for pattern in patterns:
+        if any(char in pattern for char in "*?["):
+            raise CommandSandboxUnavailableError(
+                "smart-approve cannot hide a denylisted glob with bubblewrap; "
+                f"use exact paths on Linux: {pattern}"
+            )
+        path = Path(pattern).expanduser()
+        if not path.is_absolute():
+            path = workspace / path
+        paths.append(path)
+    return tuple(paths)
+
+
+def _bind_writable_grant(args: list[str], path: Path, *, directory: bool) -> None:
+    if not path.exists():
+        try:
+            path.mkdir() if directory else path.touch()
+        except OSError as exc:
+            kind = "writable path" if directory else "exact file path"
+            raise CommandSandboxUnavailableError(
+                f"smart-approve cannot create granted {kind} {path}: {exc}"
+            ) from exc
+    _append_bind(args, path, writable=True)
+
+
+def _bind_hidden_path(args: list[str], path: Path) -> None:
+    try:
+        if path.is_dir():
+            args.extend(["--tmpfs", str(path)])
+        elif path.exists():
+            args.extend(["--ro-bind", "/dev/null", str(path)])
+        else:
+            raise CommandSandboxUnavailableError(
+                f"smart-approve cannot hide missing denylisted path {path}"
+            )
+    except OSError as exc:
+        raise CommandSandboxUnavailableError(
+            f"smart-approve cannot inspect denylisted path {path}: {exc}"
+        ) from exc
+
+
+def _bubblewrap_argv(
+    inner_argv: Sequence[str],
+    *,
+    workspace_roots: Sequence[Path],
+    writable_paths: Sequence[str],
+    writable_files: Sequence[str],
+    hidden_patterns: Sequence[str],
+    unix_socket: str,
+    env: Mapping[str, str],
+    cwd: Path,
+) -> list[str]:
+    args = [
+        str(shutil.which("bwrap") or "bwrap"),
+        "--die-with-parent",
+        "--unshare-user",
+        "--unshare-net",
+        "--unshare-pid",
+        "--cap-add",
+        "CAP_NET_ADMIN",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--clearenv",
+    ]
+    for name, value in env.items():
+        args.extend(["--setenv", name, value])
+    system_roots = [
+        Path(root)
+        for root in ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/opt", "/nix")
+    ]
+    base_prefix = Path(sys.base_prefix)
+    if not any(
+        base_prefix.is_relative_to(root) for root in system_roots if root.exists()
+    ):
+        system_roots.append(base_prefix)
+    for root in system_roots:
+        _append_bind(args, root)
+    for filename in ("passwd", "group", "nsswitch.conf", "resolv.conf", "hosts"):
+        _append_bind(args, Path("/etc") / filename)
+    _append_bind(args, Path("/etc/ssl"))
+    args.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+    for root in workspace_roots:
+        _append_bind(args, root, writable=True)
+    for path in writable_paths:
+        _bind_writable_grant(args, Path(path).expanduser(), directory=True)
+    for path in writable_files:
+        _bind_writable_grant(args, Path(path).expanduser(), directory=False)
+    hidden = _literal_hidden_paths(hidden_patterns, workspace=workspace_roots[0])
+    for path in hidden:
+        _bind_hidden_path(args, path)
+    if unix_socket:
+        socket_directory = str(Path(unix_socket).parent)
+        args.extend(["--ro-bind", socket_directory, socket_directory])
+    args.extend(["--chdir", str(cwd), *inner_argv])
+    return args
+
+
+# Runs inside the Linux network namespace. It is the only TCP listener there;
+# every accepted connection is relayed byte-for-byte over the bind-mounted
+# Unix socket to the trusted bridge in the host process.
+_LINUX_FORWARDER = r"""
+import ctypes
+import fnmatch
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+
+port = int(sys.argv[2])
+argv = json.loads(sys.argv[3])
+unix_socket = sys.argv[1]
+if not os.path.exists(unix_socket):
+    raise SystemExit("smart-approve proxy socket is not visible in the sandbox")
+
+def copy(source, target):
+    try:
+        while True:
+            data = source.recv(65536)
+            if not data:
+                break
+            target.sendall(data)
+    except OSError:
+        pass
+    for sock in (source, target):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+def handle(client):
+    try:
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream.connect(unix_socket)
+    except OSError:
+        client.close()
+        return
+    threading.Thread(target=copy, args=(client, upstream), daemon=True).start()
+    threading.Thread(target=copy, args=(upstream, client), daemon=True).start()
+
+def bring_loopback_up():
+    # A fresh network namespace starts with lo down. CAP_NET_ADMIN is confined
+    # to that namespace, so enabling loopback cannot alter the host network.
+    libc = ctypes.CDLL(None, use_errno=True)
+    request = ctypes.create_string_buffer(40)
+    struct.pack_into("16sH", request, 0, b"lo", 0)
+    control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if libc.ioctl(control.fileno(), 0x8913, request) != 0:  # SIOCGIFFLAGS
+            raise OSError(ctypes.get_errno(), "could not inspect loopback")
+        flags = struct.unpack_from("H", request, 16)[0]
+        struct.pack_into("H", request, 16, flags | 1)  # IFF_UP
+        if libc.ioctl(control.fileno(), 0x8914, request) != 0:  # SIOCSIFFLAGS
+            raise OSError(ctypes.get_errno(), "could not enable loopback")
+    finally:
+        control.close()
+
+bring_loopback_up()
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", port))
+listener.listen()
+listener.settimeout(0.2)
+child = subprocess.Popen(argv)
+
+def forward_signal(signum, _frame):
+    if child.poll() is None:
+        child.send_signal(signum)
+
+signal.signal(signal.SIGTERM, forward_signal)
+signal.signal(signal.SIGINT, forward_signal)
+while child.poll() is None:
+    try:
+        connection, _ = listener.accept()
+    except TimeoutError:
+        continue
+    except socket.timeout:
+        continue
+    threading.Thread(target=handle, args=(connection,), daemon=True).start()
+raise SystemExit(child.returncode)
+"""
+
+

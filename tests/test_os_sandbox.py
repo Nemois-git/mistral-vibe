@@ -310,6 +310,40 @@ async def test_background_process_terminal_snapshot_removes_macos_scratch(
             await asyncio.sleep(0.01)
 
 
+def test_scratch_cleanup_removes_readonly_directories(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    readonly = scratch / "docs"
+    readonly.mkdir(parents=True)
+    (readonly / "guide.txt").write_text("read-only")
+    readonly.chmod(0o555)
+    os_sandbox._register_scratch_dir(scratch)
+
+    try:
+        os_sandbox.cleanup_sandbox_scratch(str(scratch))
+    finally:
+        if readonly.exists():
+            readonly.chmod(0o755)
+
+    assert not scratch.exists()
+    assert scratch not in os_sandbox._SCRATCH_DIRS
+
+
+def test_failed_scratch_cleanup_stays_registered(monkeypatch, tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    os_sandbox._register_scratch_dir(scratch)
+
+    def fail_remove(*_args, **_kwargs) -> None:
+        raise PermissionError("still busy")
+
+    monkeypatch.setattr(os_sandbox.shutil, "rmtree", fail_remove)
+
+    os_sandbox.cleanup_sandbox_scratch(str(scratch))
+
+    assert scratch in os_sandbox._SCRATCH_DIRS
+    os_sandbox._SCRATCH_DIRS.discard(scratch)
+
+
 @pytest.mark.asyncio
 async def test_linux_invocation_uses_network_namespace_and_fail_closed_globs(
     monkeypatch, tmp_path: Path

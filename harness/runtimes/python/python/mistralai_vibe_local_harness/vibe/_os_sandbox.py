@@ -612,12 +612,38 @@ _SCRATCH_LOCK = threading.Lock()
 _SCRATCH_ATEXIT_REGISTERED = False
 
 
+def _chmod_scratch_error(
+    function: Callable[..., object], path: str, exc: BaseException
+) -> None:
+    if not isinstance(exc, PermissionError):
+        raise exc
+    for candidate in (Path(path), Path(path).parent):
+        try:
+            mode = os.lstat(candidate).st_mode
+        except OSError:
+            continue
+        if stat.S_ISDIR(mode):
+            os.chmod(
+                candidate,
+                stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
+                follow_symlinks=False,
+            )
+    function(path)
+
+
+def _remove_scratch_tree(path: Path) -> None:
+    shutil.rmtree(path, onexc=_chmod_scratch_error)
+
+
 def _cleanup_scratch_dirs() -> None:
     with _SCRATCH_LOCK:
         paths = tuple(_SCRATCH_DIRS)
         _SCRATCH_DIRS.clear()
     for path in paths:
-        shutil.rmtree(path, ignore_errors=True)
+        try:
+            _remove_scratch_tree(path)
+        except OSError:
+            pass
 
 
 def _register_scratch_dir(path: Path) -> None:
@@ -636,8 +662,14 @@ def cleanup_sandbox_scratch(path: str | None) -> None:
     with _SCRATCH_LOCK:
         if scratch not in _SCRATCH_DIRS:
             return
-        _SCRATCH_DIRS.remove(scratch)
-    shutil.rmtree(scratch, ignore_errors=True)
+    try:
+        _remove_scratch_tree(scratch)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    with _SCRATCH_LOCK:
+        _SCRATCH_DIRS.discard(scratch)
 
 
 _SANDBOX_STATE_DIRS: set[Path] = set()

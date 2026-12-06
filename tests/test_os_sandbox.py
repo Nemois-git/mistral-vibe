@@ -222,10 +222,7 @@ async def test_macos_invocation_hides_denied_paths_and_filters_network(
     )
 
     assert argv[0] == "/usr/bin/sandbox-exec"
-    assert argv[3:5] == ["/bin/sh", "-c"]
-    assert "rm -rf --" in argv[5]
-    assert str(scratch) in argv[5]
-    assert argv[7:] == ["/bin/sh", "-c", "cat secret.txt"]
+    assert argv[3:] == ["/bin/sh", "-c", "cat secret.txt"]
     profile = argv[2]
     deny = f'(deny file-read* file-write* (literal "{secret}"))'
     assert deny in profile
@@ -338,6 +335,8 @@ async def test_linux_launch_materializes_only_a_call_specific_writable_file(
     monkeypatch.setattr(os_sandbox, "validate_command_sandbox_host", lambda: None)
     monkeypatch.setattr(os_sandbox.shutil, "which", lambda _name: "/usr/bin/bwrap")
     approved = tmp_path.parent / "approved-report"
+    approved.write_text("existing")
+    missing = tmp_path.parent / "missing-report"
 
     argv, _env = await prepare_sandboxed_invocation(
         ["/bin/sh", "-c", "true"],
@@ -348,10 +347,19 @@ async def test_linux_launch_materializes_only_a_call_specific_writable_file(
         creatable_files=(approved,),
     )
 
-    assert approved.exists()
     bind = argv.index(str(approved))
     assert argv[bind - 1] == "--bind"
     assert argv[bind + 1] == str(approved)
+    with pytest.raises(CommandSandboxUnavailableError, match="parent directory"):
+        await prepare_sandboxed_invocation(
+            ["/bin/sh", "-c", "true"],
+            workspace_roots=(tmp_path,),
+            cwd=tmp_path,
+            env={},
+            policy=CommandSandboxPolicy(),
+            creatable_files=(missing,),
+        )
+    assert not missing.exists()
 
 
 @pytest.mark.asyncio

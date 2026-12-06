@@ -248,19 +248,10 @@ def _darwin_invocation(
         network_port=network_port,
         temporary_root=temporary_root,
     )
-    cleanup = (
-        '"$@"; status=$?; rm -rf -- '
-        + shlex.quote(str(temporary_root))
-        + '; exit "$status"'
-    )
     return [
         str(shutil.which("sandbox-exec") or "sandbox-exec"),
         "-p",
         profile,
-        "/bin/sh",
-        "-c",
-        cleanup,
-        "vibe-sandbox-command",
         *argv,
     ], env
 
@@ -854,21 +845,23 @@ def _literal_hidden_paths(
     return tuple(paths)
 
 
-def _bind_writable_grant(
-    args: list[str], path: Path, *, create_missing: bool = False
-) -> None:
-    # A persistent missing grant is skipped rather than materialized: launching
+def _bind_writable_grant(args: list[str], path: Path) -> None:
+    # A missing persistent grant is skipped rather than materialized: launching
     # an unrelated command must never recreate a file or directory the user
-    # deleted. A missing call-specific approved target is materialized because
-    # bubblewrap cannot bind-mount a nonexistent exact file.
-    if create_missing and not os.path.lexists(path):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-        except OSError as exc:
-            raise CommandSandboxUnavailableError(
-                f"smart-approve cannot prepare approved writable file {path}: {exc}"
-            ) from exc
+    # deleted.
+    _append_bind(args, path, writable=True)
+
+
+def _bind_creatable_file(args: list[str], path: Path) -> None:
+    if not os.path.lexists(path):
+        raise CommandSandboxUnavailableError(
+            "smart-approve cannot sandbox-create the exact approved file "
+            f"{path} on Linux; grant its parent directory instead"
+        )
+    if path.is_symlink() or not path.is_file():
+        raise CommandSandboxUnavailableError(
+            f"smart-approve approved file {path} is not a regular file"
+        )
     _append_bind(args, path, writable=True)
 
 
@@ -958,6 +951,19 @@ def _bubblewrap_argv(
     for path in writable_paths:
         _bind_writable_grant(args, Path(path).expanduser())
     bound_files: set[str] = set()
+    writable_trees = (
+        *workspace_roots,
+        *(Path(path).expanduser() for path in writable_paths),
+    )
+    for path in creatable_files:
+        expanded = path.expanduser()
+        key = str(expanded)
+        if key in bound_files or any(
+            expanded.is_relative_to(root) for root in writable_trees
+        ):
+            continue
+        bound_files.add(key)
+        _bind_creatable_file(args, expanded)
     for path in writable_files:
         expanded = Path(path).expanduser()
         key = str(expanded)
@@ -965,13 +971,6 @@ def _bubblewrap_argv(
             continue
         bound_files.add(key)
         _bind_writable_grant(args, expanded)
-    for path in creatable_files:
-        expanded = path.expanduser()
-        key = str(expanded)
-        if key in bound_files:
-            continue
-        bound_files.add(key)
-        _bind_writable_grant(args, expanded, create_missing=True)
     hidden = _literal_hidden_paths(hidden_patterns, workspace=workspace_roots[0])
     for path in hidden:
         _bind_hidden_path(args, path)

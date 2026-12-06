@@ -1148,11 +1148,17 @@ Every session runs one agent and one approval policy, chosen independently:
 - **ask**: Requests approval for tool executions
 - **accept-edits**: Default policy; auto-approves file edits but asks for other tools
 - **smart-approve**: A classifier auto-runs the calls it judges safe and asks for
-  the risky ones (shown once your account has it, or when chosen explicitly)
-  On its prompt, "Allow for remainder of this session" remembers the class of
-  call it names, e.g. reading files under a folder or commands starting with
-  `grep`. Risky calls, such as writes to protected files and force pushes,
-  still ask every time.
+  the risky ones (shown once your account has it, or when chosen explicitly).
+  Shell commands in this policy run inside the OS sandbox: Seatbelt on macOS
+  (`sandbox-exec`) or bubblewrap (`bwrap`) on Linux. The sandbox limits file
+  writes to the workspace and granted path scopes, hides denylisted paths, and
+  sends network traffic through the configured HTTP(S) proxy (or nowhere when
+  none is configured). Login shell profiles are not read for these commands.
+  A session cannot open in this policy on an unsupported platform or when the
+  sandbox tool is missing. On its prompt, "Allow for remainder of this session"
+  remembers the class of call it names, e.g. reading files under a folder or
+  commands starting with `grep`. Risky calls, such as writes to protected files
+  and force pushes, still ask every time.
 - **auto-approve**: Auto-approves all tool calls
 
 A file in `~/.vibe/agents/` (or an org-managed agents directory) named after a

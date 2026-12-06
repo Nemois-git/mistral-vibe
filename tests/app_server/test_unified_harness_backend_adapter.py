@@ -7480,6 +7480,7 @@ async def test_smart_approve_mode_sets_gated_tools_to_classify(
     assert tool_modes["process.start"] == "classify"
     # Provided/MCP tools are gated by the classifier under smart approve too.
     assert adapter_config.provided_tool_mode == "classify"
+    assert adapter_config.command_sandbox is not None
     # The mode contributes no binding of its own, and `hooks.bindings` carries only
     # the builtins: the lazy AGENTS.md injection (whose handler rides the
     # Host-global registry instead) plus the user's.

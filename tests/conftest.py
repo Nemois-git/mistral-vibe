@@ -133,6 +133,18 @@ def _no_generated_titles(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_os_sandbox_host_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Tests emulate every platform on one host; requiring that host's bwrap or
+    # Seatbelt probe would make Linux/Windows cases host-dependent. The probe
+    # itself is covered directly in tests/test_os_sandbox.py.
+    try:
+        from mistralai_vibe_local_harness.vibe import _runtime_config
+    except ImportError:
+        return
+    monkeypatch.setattr(_runtime_config, "validate_command_sandbox_host", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_windows_shell_cache() -> None:
     # resolve_windows_shell is cached for the process; tests vary sys.platform,
     # env, and shutil.which between cases, so clear it before each test.

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import fnmatch
@@ -17,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import ssl
@@ -24,7 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from mistralai_vibe_local_harness.vibe._ssl import (
     ClientCertificate,
@@ -328,6 +330,20 @@ class _ProxyBridge:
             else None
         )
         self._userinfo = userinfo
+        self._local_user = "vibe-sandbox"
+        self._local_password = secrets.token_urlsafe(24)
+        self._local_authorization = (
+            "Basic "
+            + base64.b64encode(
+                f"{self._local_user}:{self._local_password}".encode()
+            ).decode()
+        )
+        self._upstream_authorization = ""
+        if userinfo:
+            credentials = unquote(userinfo[:-1]).encode()
+            self._upstream_authorization = (
+                "Basic " + base64.b64encode(credentials).decode()
+            )
         self._tcp_server: asyncio.AbstractServer | None = None
         self._unix_server: asyncio.AbstractServer | None = None
         self.endpoints: SandboxNetworkEndpoints | None = None
@@ -355,7 +371,7 @@ class _ProxyBridge:
             unix_socket=socket_path,
             client_url=urlunsplit((
                 "http",
-                f"{self._userinfo}127.0.0.1:{tcp_port}",
+                f"{self._local_user}:{self._local_password}@127.0.0.1:{tcp_port}",
                 "",
                 "",
                 "",
@@ -363,9 +379,52 @@ class _ProxyBridge:
         )
         return self.endpoints
 
+    def _rewrite_proxy_head(self, head: bytes) -> bytes | None:
+        lines = head[:-4].split(b"\r\n")
+        if not lines or not lines[0]:
+            return None
+        kept: list[bytes] = []
+        credentials: list[bytes] = []
+        for line in lines[1:]:
+            name, separator, value = line.partition(b":")
+            if not separator or not name:
+                return None
+            if name.lower() == b"proxy-authorization":
+                credentials.append(value.strip())
+            else:
+                kept.append(line)
+        if len(credentials) != 1:
+            return None
+        scheme, separator, token = credentials[0].partition(b" ")
+        expected = self._local_authorization.partition(" ")[2].encode()
+        if not separator or scheme.lower() != b"basic" or token != expected:
+            return None
+        if self._upstream_authorization:
+            kept.append(
+                b"Proxy-Authorization: " + self._upstream_authorization.encode()
+            )
+        return b"\r\n".join([lines[0], *kept]) + b"\r\n\r\n"
+
     async def _forward(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
     ) -> None:
+        try:
+            head = await client_reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+            client_writer.close()
+            await client_writer.wait_closed()
+            return
+        rewritten = self._rewrite_proxy_head(head)
+        if rewritten is None:
+            client_writer.write(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                b'Proxy-Authenticate: Basic realm="vibe-sandbox"\r\n'
+                b"Content-Length: 0\r\n\r\n"
+            )
+            await client_writer.drain()
+            client_writer.close()
+            await client_writer.wait_closed()
+            return
         try:
             upstream_reader, upstream_writer = await asyncio.open_connection(
                 self._host, self._port, ssl=self._tls
@@ -374,6 +433,8 @@ class _ProxyBridge:
             client_writer.close()
             await client_writer.wait_closed()
             return
+        upstream_writer.write(rewritten)
+        await upstream_writer.drain()
         await asyncio.gather(
             _pipe_stream(client_reader, upstream_writer),
             _pipe_stream(upstream_reader, client_writer),

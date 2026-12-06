@@ -85,6 +85,28 @@ def test_proxy_bridge_uses_the_runtime_tls_policy(monkeypatch) -> None:
     ]
 
 
+def test_proxy_bridge_rewrites_only_authenticated_client_credentials() -> None:
+    bridge = os_sandbox._ProxyBridge(
+        "http://user:pass@proxy.example:8080",
+        use_system_trust_store=False,
+        client_certificate=None,
+    )
+    head = (
+        b"CONNECT example.test:443 HTTP/1.1\r\n"
+        + b"Host: example.test:443\r\n"
+        + b"Proxy-Authorization: "
+        + bridge._local_authorization.encode()
+        + b"\r\n\r\n"
+    )
+
+    rewritten = bridge._rewrite_proxy_head(head)
+
+    assert rewritten is not None
+    assert bridge._local_authorization.encode() not in rewritten
+    assert b"Proxy-Authorization: Basic dXNlcjpwYXNz" in rewritten
+    assert bridge._rewrite_proxy_head(head.replace(b"Basic ", b"Basic x", 1)) is None
+
+
 @pytest.mark.asyncio
 async def test_macos_invocation_hides_denied_paths_and_filters_network(
     monkeypatch, tmp_path: Path
@@ -120,7 +142,8 @@ async def test_macos_invocation_hides_denied_paths_and_filters_network(
     assert f'(allow file-read-metadata (literal "{tmp_path}"))' in profile
     assert '(allow network-outbound (remote tcp "localhost:' in profile
     assert env["TMPDIR"] == str(scratch)
-    assert env["HTTP_PROXY"].startswith("http://127.0.0.1:")
+    assert env["HTTP_PROXY"].startswith("http://vibe-sandbox:")
+    assert "@127.0.0.1:" in env["HTTP_PROXY"]
     assert env["HTTPS_PROXY"] == env["HTTP_PROXY"]
     assert env["NO_PROXY"] == ""
 

@@ -613,18 +613,12 @@ def _bind_writable_grant(args: list[str], path: Path) -> None:
     _append_bind(args, path, writable=True)
 
 
-def _bind_hidden_path(
-    args: list[str], path: Path, *, writable_roots: Sequence[Path]
-) -> None:
+def _bind_hidden_path(args: list[str], path: Path) -> None:
     try:
         if path.is_dir():
             args.extend(["--tmpfs", str(path)])
         elif path.exists():
             args.extend(["--ro-bind", "/dev/null", str(path)])
-        elif any(path.is_relative_to(root) for root in writable_roots):
-            raise CommandSandboxUnavailableError(
-                f"smart-approve cannot hide missing denylisted path {path}"
-            )
     except OSError as exc:
         raise CommandSandboxUnavailableError(
             f"smart-approve cannot inspect denylisted path {path}: {exc}"
@@ -685,12 +679,8 @@ def _bubblewrap_argv(
     for path in writable_files:
         _bind_writable_grant(args, Path(path).expanduser())
     hidden = _literal_hidden_paths(hidden_patterns, workspace=workspace_roots[0])
-    writable_roots = (
-        *workspace_roots,
-        *(Path(path).expanduser() for path in writable_paths),
-    )
     for path in hidden:
-        _bind_hidden_path(args, path, writable_roots=writable_roots)
+        _bind_hidden_path(args, path)
     if unix_socket:
         socket_directory = str(Path(unix_socket).parent)
         args.extend(["--ro-bind", socket_directory, socket_directory])

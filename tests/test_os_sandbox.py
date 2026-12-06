@@ -164,7 +164,7 @@ async def test_linux_invocation_uses_network_namespace_and_fail_closed_globs(
 
 
 @pytest.mark.asyncio
-async def test_linux_missing_hidden_paths_outside_mounts_do_not_disable_commands(
+async def test_linux_missing_hidden_paths_do_not_disable_commands(
     monkeypatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
@@ -181,14 +181,14 @@ async def test_linux_missing_hidden_paths_outside_mounts_do_not_disable_commands
     )
 
     assert argv[0] == "/usr/bin/bwrap"
-    with pytest.raises(CommandSandboxUnavailableError, match="missing denylisted"):
-        await prepare_sandboxed_invocation(
-            ["/bin/sh", "-c", "true"],
-            workspace_roots=(tmp_path,),
-            cwd=tmp_path,
-            env={},
-            policy=CommandSandboxPolicy(hidden_patterns=(str(tmp_path / "secret"),)),
-        )
+    argv, _env = await prepare_sandboxed_invocation(
+        ["/bin/sh", "-c", "true"],
+        workspace_roots=(tmp_path,),
+        cwd=tmp_path,
+        env={},
+        policy=CommandSandboxPolicy(hidden_patterns=(str(tmp_path / "secret"),)),
+    )
+    assert argv[0] == "/usr/bin/bwrap"
 
 
 @pytest.mark.asyncio

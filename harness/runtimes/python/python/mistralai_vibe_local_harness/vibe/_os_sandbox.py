@@ -341,9 +341,7 @@ class _ProxyBridge:
         unix = None
         if unix_socket:
             socket_dir = _sandbox_socket_dir()
-            socket_path = str(
-                Path(socket_dir) / f"proxy-{os.getpid()}-{id(self):x}.sock"
-            )
+            socket_path = str(Path(socket_dir) / f"{id(self):x}.sock")
             unix = await asyncio.start_unix_server(self._forward, path=socket_path)
         else:
             tcp = await asyncio.start_server(

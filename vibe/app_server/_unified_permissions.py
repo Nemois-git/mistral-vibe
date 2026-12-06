@@ -40,6 +40,7 @@ from pydantic import BaseModel
 
 from mistralai_vibe_local_harness.protocol import RustRuntimeBuiltinToolName
 from mistralai_vibe_local_harness.vibe import PathSpace, sandbox_path
+from mistralai_vibe_local_harness.vibe._os_sandbox import CommandSandboxPolicy
 from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     PushHold,
@@ -103,9 +104,16 @@ from vibe.core.tools.utils import (
     is_path_within_workdir,
     resolve_tool_path,
     ungranted_paths,
+    with_resolved_path_globs,
 )
 from vibe.observability.logging import logger
-from vibe.permissions import OutsideWorkdirPolicy, RequiredPermission
+from vibe.permissions import (
+    OutsideWorkdirPolicy,
+    PathGrantScope,
+    RequiredPermission,
+    parse_path_grant_pattern,
+    path_grant_reads_only,
+)
 
 # The Rust Runtime's builtin tools and Vibe's tool catalogue are separate
 # namespaces; this is the only overlap the local adapter can currently execute.
@@ -180,6 +188,9 @@ PROCESS_UNGATED_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
 _PROCESS_SESSION_GRANT_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "process.write"
 })
+
+
+_PATH_DENYLIST_TOOLS = frozenset({"read_file", "write_file", "edit", "grep"})
 
 _FILE_WRITE_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "file_system.write_file",
@@ -773,6 +784,78 @@ class UnifiedPermissionResolver:
         )
         available = self._available_tools()
         return tuple(sorted(name for name in sources if name in available))
+
+    def command_sandbox_policy(self) -> CommandSandboxPolicy:
+        """The live filesystem and network policy for one Smart Approve command.
+
+        Session grants are read straight from the store; permanent grants come
+        from the config read the permission decision just refreshed. Only the
+        encoded non-read-only path grants widen writes, never shell command
+        patterns. Denylists are collected only from path-oriented tools: the
+        shell tools' denylist entries are command prefixes, not filesystem
+        paths.
+        """
+        config = (
+            self._permission_config.config
+            if self._permission_config is not None
+            else self._config.config
+        )
+        write_patterns: list[str] = []
+        write_files: list[str] = []
+        hidden: list[str] = []
+        for settings in config.tools.values():
+            for key in ("allowlist", "allowlist_extra"):
+                for pattern in settings.get(key, []):
+                    if not isinstance(pattern, str):
+                        continue
+                    parsed = parse_path_grant_pattern(pattern)
+                    if parsed is not None and not path_grant_reads_only(pattern):
+                        if parsed[0] is PathGrantScope.EXACT:
+                            write_files.append(parsed[1])
+                        else:
+                            write_patterns.append(parsed[1])
+        for rule in self._store.rules:
+            if (
+                rule.scope is PermissionScope.OUTSIDE_DIRECTORY
+                and parse_path_grant_pattern(rule.session_pattern) is not None
+                and not path_grant_reads_only(rule.session_pattern)
+            ):
+                parsed = parse_path_grant_pattern(rule.session_pattern)
+                if parsed is not None:
+                    if parsed[0] is PathGrantScope.EXACT:
+                        write_files.append(parsed[1])
+                    else:
+                        write_patterns.append(parsed[1])
+        for tool_name in _PATH_DENYLIST_TOOLS:
+            settings = config.tools.get(tool_name, {})
+            hidden.extend(
+                with_resolved_path_globs(
+                    pattern
+                    for pattern in settings.get("denylist", [])
+                    if isinstance(pattern, str)
+                )
+            )
+        proxy_url = next(
+            (
+                os.environ[name]
+                for name in (
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                )
+                if os.environ.get(name)
+            ),
+            None,
+        )
+        return CommandSandboxPolicy(
+            writable_paths=tuple(dict.fromkeys(write_patterns)),
+            writable_files=tuple(dict.fromkeys(write_files)),
+            hidden_patterns=tuple(dict.fromkeys(hidden)),
+            proxy_url=proxy_url,
+        )
 
     async def resolve(
         self, builtin: str, arguments: Mapping[str, Any]

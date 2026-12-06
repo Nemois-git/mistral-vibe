@@ -10824,6 +10824,9 @@ _LIVE_APPROVAL_POLICY_FIELDS: tuple[str, ...] = (
     # Decides classify calls when Smart Approve runs in the app server, so a
     # mid-turn switch into smart approve must carry it with the tool modes.
     "tool_policy",
+    # Read whenever a shell command starts, so entering or leaving smart
+    # approve mid-turn must move the OS-sandbox boundary with the tool modes.
+    "command_sandbox",
     # Not read per call: names the profile the fields above came from.
     "active_agent",
 )

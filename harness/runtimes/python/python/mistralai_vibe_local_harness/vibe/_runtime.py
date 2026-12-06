@@ -142,6 +142,10 @@ from mistralai_vibe_local_harness.vibe._observability import (
     record_effect_reconciliation,
     record_session_operation,
 )
+from mistralai_vibe_local_harness.vibe._os_sandbox import (
+    prepare_sandboxed_invocation,
+    sandboxed_exec_line,
+)
 from mistralai_vibe_local_harness.vibe._process_actions import (
     MutatingProcessAction,
     ProcessActionError,
@@ -4821,6 +4825,28 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             configured_shell=config.shell,
             created_at=prepared.created_at,
         )
+        if config.command_sandbox is not None and config.command_environment == "unix":
+            if start_request.shell is None:
+                raise ProcessActionError(
+                    process_error(
+                        "process_start_failed",
+                        "Background process could not be sandboxed",
+                        {"processId": request.process_id, "stage": "shell_resolution"},
+                    )
+                )
+            policy = await asyncio.to_thread(config.command_sandbox)
+            argv, env = await prepare_sandboxed_invocation(
+                [start_request.shell, "-c", start_request.command],
+                workspace_roots=config.workspace.roots,
+                cwd=start_request.cwd,
+                env=start_request.env,
+                policy=policy,
+                use_system_trust_store=config.enable_system_trust_store,
+                client_certificate=config.client_certificate,
+            )
+            start_request = replace(
+                start_request, command=sandboxed_exec_line(argv), env=env
+            )
         self._start_barrier(request.process_id)
         digest = process_request_sha256(request)
         durable = await self._dispatch_process_operation(

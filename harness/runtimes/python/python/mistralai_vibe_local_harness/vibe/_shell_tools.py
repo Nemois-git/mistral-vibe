@@ -24,6 +24,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.vibe import _sandbox_helper
+from mistralai_vibe_local_harness.vibe._os_sandbox import prepare_sandboxed_invocation
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
@@ -343,13 +344,12 @@ async def _spawn_bash_command(
 ) -> SpawnedShell:
     env = _shell_env(config.env)
     argv = _shell_argv(command, config, env)
-    if config.command_environment == "unix":
+    if config.command_environment == "unix" and config.command_sandbox is None:
         # The login profile is read once, not by a login shell per command,
-        # and before the command starts, outside its timeout. It runs with
-        # this process's environment and ``config.env``, the base a sandbox
-        # command gets from its sandbox; a bash call has no variables of its
-        # own. The fixed non-interactive settings win over what it sets. The
-        # command first sources the functions and aliases the profile defined.
+        # and before the command starts, outside its timeout. Under Smart
+        # Approve's OS sandbox it must not run on the host: profile code is
+        # command code too, so sandboxed commands start without it rather than
+        # trusting it outside the kernel boundary.
         login = await asyncio.to_thread(
             _sandbox_helper.login_shell,
             argv[0],
@@ -358,6 +358,17 @@ async def _spawn_bash_command(
         )
         env = _sandbox_helper.shell_env(login.env, {}, windows=False)
         argv = [*argv[:-1], login.command(argv[-1])]
+    if config.command_sandbox is not None:
+        policy = await asyncio.to_thread(config.command_sandbox)
+        argv, env = await prepare_sandboxed_invocation(
+            argv,
+            workspace_roots=config.workspace.roots,
+            cwd=config.workspace.cwd,
+            env=env,
+            policy=policy,
+            use_system_trust_store=config.enable_system_trust_store,
+            client_certificate=config.client_certificate,
+        )
     process = await _sandbox_helper.spawn_shell(
         argv, cwd=str(config.workspace.cwd), env=env
     )

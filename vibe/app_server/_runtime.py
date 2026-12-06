@@ -2862,6 +2862,11 @@ class HarnessProcess:
                     declared_tool_mode="ask",
                     permission_resolver=permission_resolver.resolve,
                     tool_policy=tool_policy,
+                    command_sandbox=(
+                        permission_resolver.command_sandbox_policy
+                        if smart_approve
+                        else None
+                    ),
                     skills=skills.model_payloads,
                     correlation_id_sink=correlation.record,
                     request_sent_sink=subagent_steps.counting(request_sent.record),

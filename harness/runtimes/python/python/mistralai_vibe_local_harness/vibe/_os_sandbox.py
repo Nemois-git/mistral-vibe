@@ -248,10 +248,19 @@ def _darwin_invocation(
         network_port=network_port,
         temporary_root=temporary_root,
     )
+    cleanup = (
+        '"$@"; status=$?; rm -rf -- '
+        + shlex.quote(str(temporary_root))
+        + '; exit "$status"'
+    )
     return [
         str(shutil.which("sandbox-exec") or "sandbox-exec"),
         "-p",
         profile,
+        "/bin/sh",
+        "-c",
+        cleanup,
+        "vibe-sandbox-command",
         *argv,
     ], env
 
@@ -776,6 +785,7 @@ def _seatbelt_profile(
         )
     lines.extend([
         '(allow file-read* file-write* (literal "/dev/null"))',
+        '(allow file-read* (literal "/private/var/select/sh"))',
         f'(allow file-read* file-write* (subpath "{_sb_quote(str(temporary_root))}"))',
     ])
     for pattern in hidden_patterns:

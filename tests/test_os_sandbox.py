@@ -222,6 +222,10 @@ async def test_macos_invocation_hides_denied_paths_and_filters_network(
     )
 
     assert argv[0] == "/usr/bin/sandbox-exec"
+    assert argv[3:5] == ["/bin/sh", "-c"]
+    assert "rm -rf --" in argv[5]
+    assert str(scratch) in argv[5]
+    assert argv[7:] == ["/bin/sh", "-c", "cat secret.txt"]
     profile = argv[2]
     deny = f'(deny file-read* file-write* (literal "{secret}"))'
     assert deny in profile

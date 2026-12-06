@@ -612,24 +612,66 @@ _SCRATCH_LOCK = threading.Lock()
 _SCRATCH_ATEXIT_REGISTERED = False
 
 
+@dataclass(slots=True)
+class _ScratchFrame:
+    fd: int
+    names: list[str]
+    index: int
+    name: str | None
+    parent_fd: int | None
+
+
 def _remove_scratch_tree(root: Path) -> None:
     owner_access = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
-    pending: list[tuple[Path, bool]] = [(root, False)]
-    while pending:
-        path, scanned = pending.pop()
-        mode = os.lstat(path).st_mode
-        if not stat.S_ISDIR(mode):
-            os.unlink(path)
-            continue
-        if scanned:
-            os.rmdir(path)
-            continue
-        if mode & owner_access != owner_access:
-            os.chmod(path, owner_access, follow_symlinks=False)
-        with os.scandir(path) as iterator:
-            entries = list(iterator)
-        pending.append((path, True))
-        pending.extend((Path(entry.path), False) for entry in reversed(entries))
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    mode = os.lstat(root).st_mode
+    if not stat.S_ISDIR(mode):
+        os.unlink(root)
+        return
+    if mode & owner_access != owner_access:
+        os.chmod(root, owner_access, follow_symlinks=False)
+    root_fd = os.open(root, open_flags)
+    try:
+        root_names = os.listdir(root_fd)
+    except BaseException:
+        os.close(root_fd)
+        raise
+    frames = [_ScratchFrame(root_fd, root_names, 0, None, None)]
+    try:
+        while frames:
+            frame = frames[-1]
+            if frame.index == len(frame.names):
+                frames.pop()
+                os.close(frame.fd)
+                if frame.name is None or frame.parent_fd is None:
+                    os.rmdir(root)
+                else:
+                    os.rmdir(frame.name, dir_fd=frame.parent_fd)
+                continue
+            name = frame.names[frame.index]
+            frame.index += 1
+            try:
+                child_mode = os.stat(
+                    name, dir_fd=frame.fd, follow_symlinks=False
+                ).st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(child_mode):
+                os.unlink(name, dir_fd=frame.fd)
+                continue
+            if child_mode & owner_access != owner_access:
+                os.chmod(name, owner_access, dir_fd=frame.fd, follow_symlinks=False)
+            child_fd = os.open(name, open_flags, dir_fd=frame.fd)
+            try:
+                child_names = os.listdir(child_fd)
+            except BaseException:
+                os.close(child_fd)
+                raise
+            frames.append(_ScratchFrame(child_fd, child_names, 0, name, frame.fd))
+    finally:
+        for frame in frames:
+            os.close(frame.fd)
 
 
 def _cleanup_scratch_dirs() -> None:

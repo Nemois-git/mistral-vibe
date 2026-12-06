@@ -315,7 +315,7 @@ def test_scratch_cleanup_removes_readonly_directories(tmp_path: Path) -> None:
     readonly = scratch / "docs"
     readonly.mkdir(parents=True)
     (readonly / "guide.txt").write_text("read-only")
-    readonly.chmod(0o555)
+    readonly.chmod(0)
     os_sandbox._register_scratch_dir(scratch)
 
     try:
@@ -328,6 +328,24 @@ def test_scratch_cleanup_removes_readonly_directories(tmp_path: Path) -> None:
     assert scratch not in os_sandbox._SCRATCH_DIRS
 
 
+def test_scratch_cleanup_unlinks_symlinks_without_following_them(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / "scratch"
+    outside = tmp_path / "outside"
+    scratch.mkdir()
+    outside.mkdir()
+    target = outside / "keep.txt"
+    target.write_text("keep")
+    (scratch / "link").symlink_to(outside, target_is_directory=True)
+    os_sandbox._register_scratch_dir(scratch)
+
+    os_sandbox.cleanup_sandbox_scratch(str(scratch))
+
+    assert not scratch.exists()
+    assert target.read_text() == "keep"
+
+
 def test_failed_scratch_cleanup_stays_registered(monkeypatch, tmp_path: Path) -> None:
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -336,7 +354,7 @@ def test_failed_scratch_cleanup_stays_registered(monkeypatch, tmp_path: Path) ->
     def fail_remove(*_args, **_kwargs) -> None:
         raise PermissionError("still busy")
 
-    monkeypatch.setattr(os_sandbox.shutil, "rmtree", fail_remove)
+    monkeypatch.setattr(os_sandbox, "_remove_scratch_tree", fail_remove)
 
     os_sandbox.cleanup_sandbox_scratch(str(scratch))
 

@@ -612,27 +612,24 @@ _SCRATCH_LOCK = threading.Lock()
 _SCRATCH_ATEXIT_REGISTERED = False
 
 
-def _chmod_scratch_error(
-    function: Callable[..., object], path: str, exc: BaseException
-) -> None:
-    if not isinstance(exc, PermissionError):
-        raise exc
-    for candidate in (Path(path), Path(path).parent):
-        try:
-            mode = os.lstat(candidate).st_mode
-        except OSError:
+def _remove_scratch_tree(root: Path) -> None:
+    owner_access = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+    pending: list[tuple[Path, bool]] = [(root, False)]
+    while pending:
+        path, scanned = pending.pop()
+        mode = os.lstat(path).st_mode
+        if not stat.S_ISDIR(mode):
+            os.unlink(path)
             continue
-        if stat.S_ISDIR(mode):
-            os.chmod(
-                candidate,
-                stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
-                follow_symlinks=False,
-            )
-    function(path)
-
-
-def _remove_scratch_tree(path: Path) -> None:
-    shutil.rmtree(path, onexc=_chmod_scratch_error)
+        if scanned:
+            os.rmdir(path)
+            continue
+        if mode & owner_access != owner_access:
+            os.chmod(path, owner_access, follow_symlinks=False)
+        with os.scandir(path) as iterator:
+            entries = list(iterator)
+        pending.append((path, True))
+        pending.extend((Path(entry.path), False) for entry in reversed(entries))
 
 
 def _cleanup_scratch_dirs() -> None:

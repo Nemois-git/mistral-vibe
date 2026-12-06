@@ -4819,13 +4819,20 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 ),
                 created_at=created_at,
             )
+        sandboxed = (
+            config.command_sandbox is not None and config.command_environment == "unix"
+        )
+        host_env = dict(config.env)
+        resolution_request = (
+            replace(request, process_env=host_env) if sandboxed else request
+        )
         start_request = resolve_process_start(
-            request,
+            resolution_request,
             backend=manager.backend,
             configured_shell=config.shell,
             created_at=prepared.created_at,
         )
-        if config.command_sandbox is not None and config.command_environment == "unix":
+        if sandboxed:
             if start_request.shell is None:
                 raise ProcessActionError(
                     process_error(
@@ -4835,17 +4842,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     )
                 )
             policy = await asyncio.to_thread(config.command_sandbox)
-            argv, env = await prepare_sandboxed_invocation(
+            argv, _sandbox_env = await prepare_sandboxed_invocation(
                 [start_request.shell, "-c", start_request.command],
                 workspace_roots=config.workspace.roots,
                 cwd=start_request.cwd,
-                env=start_request.env,
+                env=request.process_env,
                 policy=policy,
                 use_system_trust_store=config.enable_system_trust_store,
                 client_certificate=config.client_certificate,
             )
             start_request = replace(
-                start_request, command=sandboxed_exec_line(argv), env=env
+                start_request, command=sandboxed_exec_line(argv), env=host_env
             )
         self._start_barrier(request.process_id)
         digest = process_request_sha256(request)

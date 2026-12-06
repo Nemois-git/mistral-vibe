@@ -142,6 +142,9 @@ async def test_linux_invocation_uses_network_namespace_and_fail_closed_globs(
 
     assert argv[0] == "/usr/bin/bwrap"
     assert "--unshare-net" in argv
+    # Even without a proxy the inner bootstrap runs so loopback is up for
+    # localhost-only integration tests inside the fresh network namespace.
+    assert argv[-1] == "0"
     workspace_bind = argv.index("--bind")
     assert argv[workspace_bind + 1 : workspace_bind + 3] == [
         str(tmp_path),
@@ -156,6 +159,54 @@ async def test_linux_invocation_uses_network_namespace_and_fail_closed_globs(
             env={},
             policy=CommandSandboxPolicy(hidden_patterns=("/tmp/secret-*",)),
         )
+
+
+@pytest.mark.asyncio
+async def test_linux_missing_hidden_paths_outside_mounts_do_not_disable_commands(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os_sandbox, "validate_command_sandbox_host", lambda: None)
+    monkeypatch.setattr(os_sandbox.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    missing_outside = tmp_path.parent / f"{tmp_path.name}-outside" / "secret"
+
+    argv, _env = await prepare_sandboxed_invocation(
+        ["/bin/sh", "-c", "true"],
+        workspace_roots=(tmp_path,),
+        cwd=tmp_path,
+        env={},
+        policy=CommandSandboxPolicy(hidden_patterns=(str(missing_outside),)),
+    )
+
+    assert argv[0] == "/usr/bin/bwrap"
+    with pytest.raises(CommandSandboxUnavailableError, match="missing denylisted"):
+        await prepare_sandboxed_invocation(
+            ["/bin/sh", "-c", "true"],
+            workspace_roots=(tmp_path,),
+            cwd=tmp_path,
+            env={},
+            policy=CommandSandboxPolicy(hidden_patterns=(str(tmp_path / "secret"),)),
+        )
+
+
+@pytest.mark.asyncio
+async def test_linux_launch_does_not_recreate_a_deleted_writable_grant(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os_sandbox, "validate_command_sandbox_host", lambda: None)
+    monkeypatch.setattr(os_sandbox.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    deleted = tmp_path.parent / "deleted-report"
+
+    await prepare_sandboxed_invocation(
+        ["/bin/sh", "-c", "true"],
+        workspace_roots=(tmp_path,),
+        cwd=tmp_path,
+        env={},
+        policy=CommandSandboxPolicy(writable_files=(str(deleted),)),
+    )
+
+    assert not deleted.exists()
 
 
 def test_runtime_config_refuses_to_open_on_an_unsupported_platform(monkeypatch) -> None:

@@ -2039,23 +2039,26 @@ class _LocalActionState:
                 )
                 return None
 
-    async def _command_sandbox_facts(self, tool_name: str) -> tuple[bool, bool]:
-        """Whether this shell command will be OS-sandboxed, and whether its network is open."""
+    async def _command_sandbox_facts(
+        self, tool_name: str
+    ) -> tuple[bool, bool, object | None]:
+        """Whether this shell command will be OS-sandboxed, whether its network is open, and the source those facts came from."""
+        source = self._config.command_sandbox
         if (
             tool_name not in _SHELL_COMMAND_TOOLS
-            or self._config.command_sandbox is None
+            or source is None
             or self._config.command_environment != "unix"
         ):
-            return False, False
+            return False, False, None
         try:
-            policy = await asyncio.to_thread(self._config.command_sandbox)
+            policy = await asyncio.to_thread(source)
         except Exception:
             logger.warning(
                 "Smart approve sandbox policy failed; treating network as open",
                 exc_info=True,
             )
-            return True, True
-        return True, policy.proxy_url is not None
+            return True, True, source
+        return True, policy.proxy_url is not None, source
 
     def _allow_session_grant(
         self, action: GatedToolAction, tool_name: str, *, exact_grant: bool
@@ -2082,9 +2085,14 @@ class _LocalActionState:
         tool_name: str,
         guarded: str | None,
         explicit_ask: bool,
-        sandbox_facts: tuple[bool, bool],
+        sandbox_facts: tuple[bool, bool, object | None],
     ) -> bool:
-        sandboxed, sandbox_network_open = sandbox_facts
+        sandboxed, sandbox_network_open, source = sandbox_facts
+        if (
+            self._config.command_sandbox is not source
+            or self._config.command_environment != "unix"
+        ):
+            return False
         if guarded is not None or not sandboxed_command_auto_allows(
             tool_name,
             explicit_ask=explicit_ask,
@@ -2143,15 +2151,16 @@ class _LocalActionState:
             )
         tool_name = gated_tool_name(action)
         guard = self._guard(tool_name, action.call.arguments, outcome)
-        sandboxed, sandbox_network_open = await self._command_sandbox_facts(tool_name)
+        sandbox_facts = await self._command_sandbox_facts(tool_name)
         if (policy := self._config.tool_policy) is not None:
             return await self._policy_gate(
                 action,
                 policy,
                 outcome,
                 guard,
-                os_sandboxed=sandboxed,
-                sandbox_network_open=sandbox_network_open,
+                os_sandboxed=sandbox_facts[0],
+                sandbox_network_open=sandbox_facts[1],
+                sandbox_source=sandbox_facts[2],
             )
         if outcome.decision == "allow" and guard is not None:
             return await self._guarded_allow(action, outcome, guard)
@@ -2190,11 +2199,7 @@ class _LocalActionState:
             return None
 
         if self._auto_allow_sandboxed(
-            action,
-            tool_name,
-            guarded,
-            outcome.explicit_ask,
-            (sandboxed, sandbox_network_open),
+            action, tool_name, guarded, outcome.explicit_ask, sandbox_facts
         ):
             return None
 
@@ -2509,6 +2514,7 @@ class _LocalActionState:
         *,
         os_sandboxed: bool,
         sandbox_network_open: bool,
+        sandbox_source: object | None,
     ) -> RustEvent | None:
         """Let the Host's ``tool_policy`` decide a ``classify`` call.
 
@@ -2559,6 +2565,12 @@ class _LocalActionState:
             can_ask_user=self._request_approval is not None,
         )
         decision, failed = await self._policy_decision(policy, call, rules)
+        sandbox_auto = sandboxed_command_auto_allows(
+            tool_name,
+            explicit_ask=outcome.explicit_ask,
+            os_sandboxed=os_sandboxed,
+            sandbox_network_open=sandbox_network_open,
+        )
         if guard is not None and (
             isinstance(decision, ToolPolicyAskUser)
             or (isinstance(decision, ToolPolicyAllow) and not granted)
@@ -2585,12 +2597,7 @@ class _LocalActionState:
                     )
                 elif outcome.decision == "allow":
                     self._publish_host_allow(action, outcome)
-                elif sandboxed_command_auto_allows(
-                    tool_name,
-                    explicit_ask=outcome.explicit_ask,
-                    os_sandboxed=os_sandboxed,
-                    sandbox_network_open=sandbox_network_open,
-                ):
+                elif sandbox_auto:
                     self._publish_gate(action, "os_sandbox_allow")
                 else:
                     self._publish_gate(action, "classifier_allow")
@@ -2605,6 +2612,19 @@ class _LocalActionState:
                     action,
                     ToolPolicySettlement("allowed", "policy", None),
                 )
+                if sandbox_auto and (
+                    self._config.command_sandbox is not sandbox_source
+                    or self._config.command_environment != "unix"
+                ):
+                    self._resolved_authorized_paths.pop(action.action_id, None)
+                    return _failed_tool_action(
+                        action,
+                        code="tool_denied",
+                        message=(
+                            "The command sandbox configuration changed while this "
+                            "call was approved; retry the command"
+                        ),
+                    )
                 return None
             case ToolPolicyDeny(reason=reason):
                 self._publish_gate(action, "classifier_deny")

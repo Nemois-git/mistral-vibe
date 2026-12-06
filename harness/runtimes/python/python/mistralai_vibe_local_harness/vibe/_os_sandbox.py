@@ -552,8 +552,6 @@ def _seatbelt_profile(
 def _linux_inner_argv(
     argv: Sequence[str], *, bridge_enabled: bool, unix_socket: str
 ) -> list[str]:
-    if not bridge_enabled:
-        return list(argv)
     return [
         str(Path(sys.executable).resolve()),
         "-c",
@@ -561,6 +559,7 @@ def _linux_inner_argv(
         unix_socket,
         str(_LINUX_INNER_PROXY_PORT),
         json.dumps(list(argv)),
+        "1" if bridge_enabled else "0",
     ]
 
 
@@ -594,25 +593,23 @@ def _literal_hidden_paths(
     return tuple(paths)
 
 
-def _bind_writable_grant(args: list[str], path: Path, *, directory: bool) -> None:
-    if not path.exists():
-        try:
-            path.mkdir() if directory else path.touch()
-        except OSError as exc:
-            kind = "writable path" if directory else "exact file path"
-            raise CommandSandboxUnavailableError(
-                f"smart-approve cannot create granted {kind} {path}: {exc}"
-            ) from exc
+def _bind_writable_grant(args: list[str], path: Path) -> None:
+    # A missing grant is skipped rather than materialized: launching an unrelated
+    # command must never recreate a file or directory the user deleted. Creation
+    # of a missing approved target needs call-specific authorization, not a
+    # sandbox-wide mount side effect.
     _append_bind(args, path, writable=True)
 
 
-def _bind_hidden_path(args: list[str], path: Path) -> None:
+def _bind_hidden_path(
+    args: list[str], path: Path, *, writable_roots: Sequence[Path]
+) -> None:
     try:
         if path.is_dir():
             args.extend(["--tmpfs", str(path)])
         elif path.exists():
             args.extend(["--ro-bind", "/dev/null", str(path)])
-        else:
+        elif any(path.is_relative_to(root) for root in writable_roots):
             raise CommandSandboxUnavailableError(
                 f"smart-approve cannot hide missing denylisted path {path}"
             )
@@ -665,12 +662,16 @@ def _bubblewrap_argv(
     for root in workspace_roots:
         _append_bind(args, root, writable=True)
     for path in writable_paths:
-        _bind_writable_grant(args, Path(path).expanduser(), directory=True)
+        _bind_writable_grant(args, Path(path).expanduser())
     for path in writable_files:
-        _bind_writable_grant(args, Path(path).expanduser(), directory=False)
+        _bind_writable_grant(args, Path(path).expanduser())
     hidden = _literal_hidden_paths(hidden_patterns, workspace=workspace_roots[0])
+    writable_roots = (
+        *workspace_roots,
+        *(Path(path).expanduser() for path in writable_paths),
+    )
     for path in hidden:
-        _bind_hidden_path(args, path)
+        _bind_hidden_path(args, path, writable_roots=writable_roots)
     if unix_socket:
         socket_directory = str(Path(unix_socket).parent)
         args.extend(["--ro-bind", socket_directory, socket_directory])
@@ -695,8 +696,9 @@ import threading
 
 port = int(sys.argv[2])
 argv = json.loads(sys.argv[3])
+bridge_enabled = sys.argv[4] == "1"
 unix_socket = sys.argv[1]
-if not os.path.exists(unix_socket):
+if bridge_enabled and not os.path.exists(unix_socket):
     raise SystemExit("smart-approve proxy socket is not visible in the sandbox")
 
 def copy(source, target):
@@ -742,11 +744,13 @@ def bring_loopback_up():
         control.close()
 
 bring_loopback_up()
-listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-listener.bind(("127.0.0.1", port))
-listener.listen()
-listener.settimeout(0.2)
+listener = None
+if bridge_enabled:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen()
+    listener.settimeout(0.2)
 child = subprocess.Popen(argv)
 
 def forward_signal(signum, _frame):
@@ -756,6 +760,12 @@ def forward_signal(signum, _frame):
 signal.signal(signal.SIGTERM, forward_signal)
 signal.signal(signal.SIGINT, forward_signal)
 while child.poll() is None:
+    if listener is None:
+        try:
+            child.wait(0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        continue
     try:
         connection, _ = listener.accept()
     except TimeoutError:

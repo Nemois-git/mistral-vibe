@@ -27,7 +27,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from mistralai_vibe_local_harness.vibe._ssl import (
     ClientCertificate,
@@ -160,6 +160,7 @@ async def prepare_sandboxed_invocation(
     cwd: Path,
     env: Mapping[str, str],
     policy: CommandSandboxPolicy,
+    creatable_files: Sequence[Path] = (),
     use_system_trust_store: bool = False,
     client_certificate: ClientCertificate | None = None,
 ) -> tuple[list[str], dict[str, str]]:
@@ -183,6 +184,7 @@ async def prepare_sandboxed_invocation(
             workspace_roots=workspace_roots,
             env=sandbox_env,
             policy=policy,
+            creatable_files=creatable_files,
             network_port=None if bridge is None else bridge.tcp_port,
         )
     socket_path = "" if bridge is None else bridge.unix_socket
@@ -214,6 +216,7 @@ async def prepare_sandboxed_invocation(
         cwd=cwd,
         env=sandbox_env,
         policy=policy,
+        creatable_files=creatable_files,
         unix_socket=socket_path,
         bridge_enabled=bridge is not None,
     )
@@ -225,6 +228,7 @@ def _darwin_invocation(
     workspace_roots: Sequence[Path],
     env: dict[str, str],
     policy: CommandSandboxPolicy,
+    creatable_files: Sequence[Path],
     network_port: int | None,
 ) -> tuple[list[str], dict[str, str]]:
     # One empty scratch directory per command, never the user's shared temp
@@ -236,7 +240,10 @@ def _darwin_invocation(
     profile = _seatbelt_profile(
         workspace_roots=workspace_roots,
         writable_paths=policy.writable_paths,
-        writable_files=policy.writable_files,
+        writable_files=(
+            *policy.writable_files,
+            *(str(path) for path in creatable_files),
+        ),
         hidden_patterns=policy.hidden_patterns,
         network_port=network_port,
         temporary_root=temporary_root,
@@ -256,6 +263,7 @@ def _linux_invocation(
     cwd: Path,
     env: dict[str, str],
     policy: CommandSandboxPolicy,
+    creatable_files: Sequence[Path],
     unix_socket: str,
     bridge_enabled: bool,
 ) -> tuple[list[str], dict[str, str]]:
@@ -268,6 +276,7 @@ def _linux_invocation(
             workspace_roots=workspace_roots,
             writable_paths=policy.writable_paths,
             writable_files=policy.writable_files,
+            creatable_files=creatable_files,
             hidden_patterns=policy.hidden_patterns,
             unix_socket=unix_socket,
             env_file=_linux_env_file(env),
@@ -342,6 +351,64 @@ def _digest_fields(value: bytes) -> dict[bytes, bytes]:
     return fields
 
 
+def _valid_digest_uri(uri: bytes | None, target: bytes) -> bool:
+    if uri == target:
+        return True
+    if uri is None:
+        return False
+    try:
+        parsed_target = urlsplit(target)
+    except ValueError:
+        return False
+    if parsed_target.scheme not in {b"http", b"https"} or not parsed_target.netloc:
+        return False
+    origin_form = parsed_target.path or b"/"
+    if parsed_target.query:
+        origin_form += b"?" + parsed_target.query
+    return uri == origin_form
+
+
+def _valid_digest_identity(
+    fields: dict[bytes, bytes], *, username: str, nonce: str
+) -> bool:
+    return (
+        fields.get(b"username") == username.encode()
+        and fields.get(b"realm") == b"vibe-sandbox"
+        and fields.get(b"nonce") == nonce.encode()
+    )
+
+
+def _expected_digest_response(
+    *,
+    username: str,
+    password: str,
+    nonce: str,
+    fields: dict[bytes, bytes],
+    method: bytes,
+    uri: bytes,
+) -> bytes:
+    ha1 = (
+        hashlib
+        .md5(f"{username}:vibe-sandbox:{password}".encode(), usedforsecurity=False)
+        .hexdigest()
+        .encode()
+    )
+    ha2 = hashlib.md5(method + b":" + uri, usedforsecurity=False).hexdigest().encode()
+    qop = fields.get(b"qop")
+    if qop:
+        material = b":".join((
+            ha1,
+            nonce.encode(),
+            fields.get(b"nc") or b"",
+            fields.get(b"cnonce") or b"",
+            qop,
+            ha2,
+        ))
+    else:
+        material = b":".join((ha1, nonce.encode(), ha2))
+    return hashlib.md5(material, usedforsecurity=False).hexdigest().encode()
+
+
 class _ProxyBridge:
     def __init__(
         self,
@@ -361,7 +428,15 @@ class _ProxyBridge:
             if use_tls
             else None
         )
-        self._userinfo = userinfo
+        self._upstream_authorization = None
+        if userinfo:
+            username, _separator, password = userinfo[:-1].partition(":")
+            self._upstream_authorization = (
+                "Basic "
+                + base64.b64encode(
+                    f"{unquote(username)}:{unquote(password)}".encode()
+                ).decode()
+            )
         self._local_user = "vibe-sandbox"
         self._local_password = secrets.token_urlsafe(24)
         self._local_digest_nonce = secrets.token_hex(16)
@@ -393,13 +468,12 @@ class _ProxyBridge:
             tcp_port = tcp.sockets[0].getsockname()[1]
         self._tcp_server = tcp
         self._unix_server = unix
-        userinfo = self._userinfo or f"{self._local_user}:{self._local_password}@"
         self.endpoints = SandboxNetworkEndpoints(
             tcp_port=tcp_port,
             unix_socket=socket_path,
             client_url=urlunsplit((
                 "http",
-                f"{userinfo}127.0.0.1:{tcp_port}",
+                f"{self._local_user}:{self._local_password}@127.0.0.1:{tcp_port}",
                 "",
                 "",
                 "",
@@ -420,40 +494,26 @@ class _ProxyBridge:
         if len(request_parts) <= 1:
             return False
         fields = _digest_fields(proof)
-        username = fields.get(b"username")
-        realm = fields.get(b"realm")
-        nonce = fields.get(b"nonce")
         uri = fields.get(b"uri")
         response = fields.get(b"response")
         if (
-            username != self._local_user.encode()
-            or realm != b"vibe-sandbox"
-            or nonce != self._local_digest_nonce.encode()
-            or uri != request_parts[1]
+            uri is None
             or response is None
+            or not _valid_digest_identity(
+                fields, username=self._local_user, nonce=self._local_digest_nonce
+            )
+            or not _valid_digest_uri(uri, request_parts[1])
         ):
             return False
-        ha1 = hashlib.md5(
-            f"{self._local_user}:vibe-sandbox:{self._local_password}".encode(),
-            usedforsecurity=False,
-        ).hexdigest()
-        ha2 = hashlib.md5(
-            request_parts[0] + b":" + uri, usedforsecurity=False
-        ).hexdigest()
-        qop = fields.get(b"qop")
-        if qop:
-            material = ":".join((
-                ha1,
-                self._local_digest_nonce,
-                (fields.get(b"nc") or b"").decode(errors="ignore"),
-                (fields.get(b"cnonce") or b"").decode(errors="ignore"),
-                qop.decode(errors="ignore"),
-                ha2,
-            ))
-        else:
-            material = f"{ha1}:{self._local_digest_nonce}:{ha2}"
-        expected = hashlib.md5(material.encode(), usedforsecurity=False).hexdigest()
-        return hmac.compare_digest(response.decode(errors="ignore"), expected)
+        expected = _expected_digest_response(
+            username=self._local_user,
+            password=self._local_password,
+            nonce=self._local_digest_nonce,
+            fields=fields,
+            method=request_parts[0],
+            uri=uri,
+        )
+        return hmac.compare_digest(response, expected)
 
     def _rewrite_proxy_head(self, head: bytes) -> bytes | None:
         lines = head[:-4].split(b"\r\n")
@@ -475,6 +535,10 @@ class _ProxyBridge:
             return None
         if not self._valid_local_credentials(credentials[0], lines[0]):
             return None
+        if self._upstream_authorization is not None:
+            kept.append(
+                b"Proxy-Authorization: " + self._upstream_authorization.encode()
+            )
         kept.append(b"Connection: close")
         return b"\r\n".join([lines[0], *kept]) + b"\r\n\r\n"
 
@@ -487,10 +551,7 @@ class _ProxyBridge:
             client_writer.close()
             await client_writer.wait_closed()
             return
-        if self._userinfo:
-            rewritten = head
-        else:
-            rewritten = self._rewrite_proxy_head(head)
+        rewritten = self._rewrite_proxy_head(head)
         if rewritten is None:
             client_writer.write(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n"
@@ -498,7 +559,7 @@ class _ProxyBridge:
                 + b'Proxy-Authenticate: Digest realm="vibe-sandbox", nonce="'
                 + self._local_digest_nonce.encode()
                 + b'", algorithm=MD5, qop="auth"\r\n'
-                + b"Content-Length: 0\r\n\r\n"
+                + b"Connection: close\r\nContent-Length: 0\r\n\r\n"
             )
             await client_writer.drain()
             client_writer.close()
@@ -783,11 +844,21 @@ def _literal_hidden_paths(
     return tuple(paths)
 
 
-def _bind_writable_grant(args: list[str], path: Path) -> None:
-    # A missing grant is skipped rather than materialized: launching an unrelated
-    # command must never recreate a file or directory the user deleted. Creation
-    # of a missing approved target needs call-specific authorization, not a
-    # sandbox-wide mount side effect.
+def _bind_writable_grant(
+    args: list[str], path: Path, *, create_missing: bool = False
+) -> None:
+    # A persistent missing grant is skipped rather than materialized: launching
+    # an unrelated command must never recreate a file or directory the user
+    # deleted. A missing call-specific approved target is materialized because
+    # bubblewrap cannot bind-mount a nonexistent exact file.
+    if create_missing and not os.path.lexists(path):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        except OSError as exc:
+            raise CommandSandboxUnavailableError(
+                f"smart-approve cannot prepare approved writable file {path}: {exc}"
+            ) from exc
     _append_bind(args, path, writable=True)
 
 
@@ -831,6 +902,7 @@ def _bubblewrap_argv(
     workspace_roots: Sequence[Path],
     writable_paths: Sequence[str],
     writable_files: Sequence[str],
+    creatable_files: Sequence[Path],
     hidden_patterns: Sequence[str],
     unix_socket: str,
     env_file: Path,
@@ -875,8 +947,21 @@ def _bubblewrap_argv(
         _append_bind(args, root, writable=True)
     for path in writable_paths:
         _bind_writable_grant(args, Path(path).expanduser())
+    bound_files: set[str] = set()
     for path in writable_files:
-        _bind_writable_grant(args, Path(path).expanduser())
+        expanded = Path(path).expanduser()
+        key = str(expanded)
+        if key in bound_files:
+            continue
+        bound_files.add(key)
+        _bind_writable_grant(args, expanded)
+    for path in creatable_files:
+        expanded = path.expanduser()
+        key = str(expanded)
+        if key in bound_files:
+            continue
+        bound_files.add(key)
+        _bind_writable_grant(args, expanded, create_missing=True)
     hidden = _literal_hidden_paths(hidden_patterns, workspace=workspace_roots[0])
     for path in hidden:
         _bind_hidden_path(args, path)

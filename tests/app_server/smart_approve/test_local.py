@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from pathlib import Path
 
 from pydantic import JsonValue
 import pytest
@@ -13,6 +14,8 @@ import pytest
 from mistralai_vibe_local_harness.protocol import (
     RustRuntimeBuiltinToolCall,
     RustRuntimeBuiltinToolCallAction,
+    RustToolSucceededEvent,
+    RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject
 from mistralai_vibe_local_harness.vibe import (
@@ -20,6 +23,7 @@ from mistralai_vibe_local_harness.vibe import (
     LocalRuntimeAdapterConfig,
     _runtime_config,
 )
+import mistralai_vibe_local_harness.vibe._local_actions as local_actions_module
 from mistralai_vibe_local_harness.vibe._local_actions import (
     HookHandlers,
     _LocalActionState,
@@ -279,6 +283,58 @@ def test_the_runtime_classifier_path_also_uses_a_closed_network_sandbox(
     assert result is None
     assert gate_events[0]["approval_reason"] == "os_sandbox_allow"
     assert state._approval_notes["a0"] == "Auto-approved: contained by the OS sandbox"
+
+
+def test_a_one_time_shell_write_reaches_foreground_and_process_launches(
+    monkeypatch,
+) -> None:
+    outside = Path("/etc/vibe-approved-write")
+    captured: list[tuple[Path, ...]] = []
+
+    async def fake_execute(
+        action: RustRuntimeBuiltinToolCallAction,
+        _config: LocalRuntimeAdapterConfig,
+        *,
+        session: object,
+        timeout_advice: str,
+        creatable_files: tuple[Path, ...],
+    ) -> RustToolSucceededEvent:
+        captured.append(creatable_files)
+        return RustToolSucceededEvent(
+            action_id=action.action_id,
+            call_id=action.call_id,
+            result=RustToolSuccessResult(),
+        )
+
+    monkeypatch.setattr(local_actions_module, "execute_shell_tool", fake_execute)
+
+    async def approve(
+        _action: object,
+        _reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        return ApprovalGrant.ONCE
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(decision="ask", shell_write_paths=(outside,))
+
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "ask"}, permission_resolver=resolve
+    )
+
+    foreground = _LocalActionState(config, approve, None, HookHandlers())
+    asyncio.run(foreground.execute(_bash("echo x > /etc/vibe-approved-write", "a0")))
+    process = _LocalActionState(config, approve, None, HookHandlers())
+    event, process_files = asyncio.run(
+        process.gate_process_call(_bash("echo x > /etc/vibe-approved-write", "a1"))
+    )
+
+    assert captured == [(outside,)]
+    assert event is None
+    assert process_files == (outside,)
 
 
 async def _gate(

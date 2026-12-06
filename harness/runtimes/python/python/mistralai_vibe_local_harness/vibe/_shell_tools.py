@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 from typing import cast
 
@@ -187,6 +188,7 @@ async def execute_shell_tool(
     *,
     session: ShellSession | None = None,
     timeout_advice: str | None = None,
+    creatable_files: tuple[Path, ...] = (),
 ) -> RustToolSucceededEvent | RustToolFailedEvent:
     """Run a bash tool call, in ``session`` when given; see ``ShellSession``.
 
@@ -201,6 +203,7 @@ async def execute_shell_tool(
             config,
             session=session,
             timeout_advice=timeout_advice,
+            creatable_files=creatable_files,
         )
         return _succeeded(action, result.model_dump(mode="json"))
     except asyncio.CancelledError:
@@ -215,6 +218,7 @@ async def run_bash(
     *,
     session: ShellSession | None = None,
     timeout_advice: str | None = None,
+    creatable_files: tuple[Path, ...] = (),
 ) -> BashResult:
     """Run a bash command where the workspace lives.
 
@@ -228,7 +232,9 @@ async def run_bash(
         return await _run_bash_in_sandbox(
             args, config, config.sandbox, session=session, timeout_advice=timeout_advice
         )
-    spawned = await _spawn_bash_command(args.command, config)
+    spawned = await _spawn_bash_command(
+        args.command, config, creatable_files=creatable_files
+    )
     return BashResult.model_validate(
         await _sandbox_helper.collect_bash(
             spawned.process,
@@ -340,7 +346,10 @@ async def _read_sandbox_login_env(
 
 
 async def _spawn_bash_command(
-    command: str, config: LocalRuntimeAdapterConfig
+    command: str,
+    config: LocalRuntimeAdapterConfig,
+    *,
+    creatable_files: tuple[Path, ...] = (),
 ) -> SpawnedShell:
     env = _shell_env(config.env)
     argv = _shell_argv(command, config, env)
@@ -366,6 +375,7 @@ async def _spawn_bash_command(
             cwd=config.workspace.cwd,
             env=env,
             policy=policy,
+            creatable_files=creatable_files,
             use_system_trust_store=config.enable_system_trust_store,
             client_certificate=config.client_certificate,
         )

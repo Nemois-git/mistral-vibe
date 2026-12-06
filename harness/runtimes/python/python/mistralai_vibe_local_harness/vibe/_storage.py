@@ -846,6 +846,7 @@ class PreparedProcessStartV1(_StoredModel):
     cwd: str
     command_environment: Literal["unix", "git_bash", "powershell"]
     created_at: Timestamp
+    sandbox_writable_files: tuple[str, ...] = ()
 
 
 class ManagedProcessV1(_StoredModel):

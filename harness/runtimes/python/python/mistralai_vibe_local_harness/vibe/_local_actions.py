@@ -802,6 +802,7 @@ class _LocalActionState:
         # gate and run as concurrent tasks, so one shared slot would let one
         # gate erase what another had already been approved for.
         self._resolved_authorized_paths: dict[str, Path] = {}
+        self._resolved_shell_write_paths: dict[str, tuple[Path, ...]] = {}
         # One gate prompt at a time, and how many prompts of any kind have
         # ended, so a call that waited behind one knows its permissions may
         # have changed. See ``_gate_tool_call``.
@@ -987,7 +988,12 @@ class _LocalActionState:
         if resolver is None:
             return ALWAYS_ASK
         try:
-            return await resolver(gated_tool_name(action), action.call.arguments)
+            outcome = await resolver(gated_tool_name(action), action.call.arguments)
+            if gated_tool_name(action) in _SHELL_COMMAND_TOOLS:
+                self._resolved_shell_write_paths[action.action_id] = (
+                    outcome.shell_write_paths
+                )
+            return outcome
         except Exception:  # a broken resolver must still prompt
             logger.warning(
                 "Permission resolver failed for %s; falling back to asking",
@@ -1001,14 +1007,19 @@ class _LocalActionState:
 
     async def gate_process_call(
         self, action: RustRuntimeBuiltinToolCallAction
-    ) -> RustEvent | None:
+    ) -> tuple[RustEvent | None, tuple[Path, ...]]:
         """Gate one process call exactly as ``execute`` gates other builtins.
 
         The Runtime dispatches process actions on its own durable path, so they
         never reach ``execute``; this is that same gate for this path.
         """
-        return await self._gate_tool_call(
+        event = await self._gate_tool_call(
             action, self._config.tool_modes.get(action.call.name, "allow")
+        )
+        return event, tuple(
+            path
+            for path in self._resolved_shell_write_paths.get(action.action_id, ())
+            if self._outside_writable_roots((path,)) is not None
         )
 
     def bind_notice_sink(self, sink: PublicHistoryEntrySink) -> None:
@@ -1243,6 +1254,13 @@ class _LocalActionState:
                         timeout_advice=process_tools_timeout_advice(
                             background_processes=self._runs_background_processes(),
                             command_environment=self._config.command_environment,
+                        ),
+                        creatable_files=tuple(
+                            path
+                            for path in self._resolved_shell_write_paths.pop(
+                                action.action_id, ()
+                            )
+                            if self._outside_writable_roots((path,)) is not None
                         ),
                     ),
                     action.action_id,
@@ -1928,6 +1946,7 @@ class _LocalActionState:
         calls it covers instead of prompting for each of them.
         """
         self._resolved_authorized_paths.pop(action.action_id, None)
+        self._resolved_shell_write_paths.pop(action.action_id, None)
         mode = approval_mode(mode, bypass_approval=self._config.bypass_approval)
         if mode != "ask":
             return await self._apply_approval_mode(action, mode, None)

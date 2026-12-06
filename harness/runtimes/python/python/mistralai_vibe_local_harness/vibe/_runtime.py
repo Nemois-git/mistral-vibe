@@ -246,7 +246,8 @@ type ActionRecoverer = Callable[[RuntimeActionV1, RustAction], Awaitable[RustEve
 type EventSink = Callable[[JsonObject], Awaitable[None] | None]
 type ActionAppliedSink = Callable[[RustAction, RustEvent], Awaitable[None] | None]
 type ProcessGate = Callable[
-    [RustRuntimeBuiltinToolCallAction], Awaitable[RustEvent | None]
+    [RustRuntimeBuiltinToolCallAction],
+    Awaitable[tuple[RustEvent | None, tuple[Path, ...]]],
 ]
 type ApprovalNoteRider = Callable[[RustEvent, str], RustEvent]
 type WorkStateCallback = Callable[[], Awaitable[None] | None]
@@ -4751,10 +4752,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             recovered = await self._recover_process_action(durable, action, request)
             if recovered is not None:
                 return recovered
+        approved_writable_files: tuple[Path, ...] = ()
         if self._process_gate is not None:
             # The adapter gate owns policy here: mode, resolver, approval callback.
             if durable.prepared_process_start is None:
-                denial = await self._process_gate(action)
+                denial, approved_writable_files = await self._process_gate(action)
                 if recovering:
                     await self._settle_unasked_approval(action)
                 if denial is not None:
@@ -4781,7 +4783,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         try:
             if isinstance(request, ValidatedProcessStart):
                 return await self._start_process(
-                    durable, action, request, config, manager
+                    durable,
+                    action,
+                    request,
+                    config,
+                    manager,
+                    approved_writable_files=approved_writable_files,
                 )
             if isinstance(request, ValidatedProcessOutput):
                 return await self._read_process_output(action, request, manager)
@@ -4802,6 +4809,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         request: ValidatedProcessStart,
         config: LocalRuntimeAdapterConfig,
         manager: SessionProcessManager,
+        *,
+        approved_writable_files: tuple[Path, ...] = (),
     ) -> RustEvent:
         prepared = durable.prepared_process_start
         if prepared is None:
@@ -4818,6 +4827,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     config.command_environment,
                 ),
                 created_at=created_at,
+                sandbox_writable_files=tuple(
+                    str(path) for path in approved_writable_files
+                ),
             )
         sandboxed = (
             config.command_sandbox is not None and config.command_environment == "unix"
@@ -4848,6 +4860,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 cwd=start_request.cwd,
                 env=request.process_env,
                 policy=policy,
+                creatable_files=tuple(
+                    Path(path) for path in prepared.sandbox_writable_files
+                ),
                 use_system_trust_store=config.enable_system_trust_store,
                 client_certificate=config.client_certificate,
             )

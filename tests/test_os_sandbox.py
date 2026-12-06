@@ -133,14 +133,65 @@ def test_proxy_bridge_accepts_digest_for_its_local_capability() -> None:
     )
 
 
-def test_proxy_bridge_reuses_upstream_credentials_as_the_local_capability() -> None:
+def test_proxy_bridge_injects_upstream_basic_credentials_after_local_auth() -> None:
     bridge = os_sandbox._ProxyBridge(
         "http://user:pass@proxy.example:8080",
         use_system_trust_store=False,
         client_certificate=None,
     )
+    head = (
+        b"CONNECT example.test:443 HTTP/1.1\r\n"
+        + b"Proxy-Authorization: "
+        + bridge._local_authorization.encode()
+        + b"\r\n\r\n"
+    )
 
-    assert bridge._userinfo == "user:pass@"
+    rewritten = bridge._rewrite_proxy_head(head)
+
+    assert rewritten is not None
+    assert b"Proxy-Authorization: Basic dXNlcjpwYXNz" in rewritten
+    assert bridge._local_authorization.encode() not in rewritten
+
+
+@pytest.mark.asyncio
+async def test_proxy_bridge_hides_upstream_credentials_from_commands() -> None:
+    bridge = os_sandbox._ProxyBridge(
+        "http://user:pass@proxy.example:8080",
+        use_system_trust_store=False,
+        client_certificate=None,
+    )
+    endpoints = await bridge.start(unix_socket=False)
+    try:
+        assert endpoints.client_url.startswith(f"http://{bridge._local_user}:")
+        assert "user:pass" not in endpoints.client_url
+    finally:
+        assert bridge._tcp_server is not None
+        bridge._tcp_server.close()
+        await bridge._tcp_server.wait_closed()
+
+
+def test_proxy_bridge_accepts_digest_origin_form_for_absolute_http_targets() -> None:
+    bridge = os_sandbox._ProxyBridge(
+        "http://proxy.example:8080",
+        use_system_trust_store=False,
+        client_certificate=None,
+    )
+    ha1 = hashlib.md5(
+        f"{bridge._local_user}:vibe-sandbox:{bridge._local_password}".encode(),
+        usedforsecurity=False,
+    ).hexdigest()
+    ha2 = hashlib.md5(b"GET:/item?x=1", usedforsecurity=False).hexdigest()
+    material = f"{ha1}:{bridge._local_digest_nonce}:{ha2}"
+    response = hashlib.md5(material.encode(), usedforsecurity=False).hexdigest()
+    credentials = (
+        f'Digest username="{bridge._local_user}", realm="vibe-sandbox", '
+        f'nonce="{bridge._local_digest_nonce}", uri="/item?x=1", '
+        f'response="{response}"'
+    ).encode()
+
+    assert bridge._valid_local_credentials(
+        credentials, b"GET http://example.test/item?x=1 HTTP/1.1"
+    )
 
 
 @pytest.mark.asyncio
@@ -273,6 +324,30 @@ async def test_linux_launch_does_not_recreate_a_deleted_writable_grant(
     )
 
     assert not deleted.exists()
+
+
+@pytest.mark.asyncio
+async def test_linux_launch_materializes_only_a_call_specific_writable_file(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os_sandbox, "validate_command_sandbox_host", lambda: None)
+    monkeypatch.setattr(os_sandbox.shutil, "which", lambda _name: "/usr/bin/bwrap")
+    approved = tmp_path.parent / "approved-report"
+
+    argv, _env = await prepare_sandboxed_invocation(
+        ["/bin/sh", "-c", "true"],
+        workspace_roots=(tmp_path,),
+        cwd=tmp_path,
+        env={},
+        policy=CommandSandboxPolicy(),
+        creatable_files=(approved,),
+    )
+
+    assert approved.exists()
+    bind = argv.index(str(approved))
+    assert argv[bind - 1] == "--bind"
+    assert argv[bind + 1] == str(approved)
 
 
 @pytest.mark.asyncio

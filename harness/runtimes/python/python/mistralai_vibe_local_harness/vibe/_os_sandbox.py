@@ -67,6 +67,212 @@ _LINUX_INNER_PROXY_PORT = 46357
 _VALIDATED_PLATFORMS: set[str] = set()
 
 
+def validate_command_sandbox_host() -> None:
+    """Fail before a session opens when this host cannot start a sandbox."""
+    if sys.platform == "darwin":
+        tool = shutil.which("sandbox-exec")
+        if tool is None:
+            raise CommandSandboxUnavailableError(
+                "smart-approve requires macOS Seatbelt (sandbox-exec), which was not found"
+            )
+    elif sys.platform.startswith("linux"):
+        tool = shutil.which("bwrap")
+        if tool is None:
+            raise CommandSandboxUnavailableError(
+                "smart-approve requires bubblewrap (bwrap), which was not found"
+            )
+    else:
+        raise CommandSandboxUnavailableError(
+            f"smart-approve OS sandboxing is unsupported on {sys.platform}"
+        )
+    if sys.platform in _VALIDATED_PLATFORMS:
+        return
+    _probe_platform(tool)
+    _VALIDATED_PLATFORMS.add(sys.platform)
+
+
+def _probe_platform(tool: str) -> None:
+    try:
+        if sys.platform == "darwin":
+            profile = _seatbelt_profile(
+                workspace_roots=(Path.cwd(),),
+                writable_paths=(),
+                writable_files=(),
+                hidden_patterns=(),
+                network_port=None,
+                temporary_root=Path(tempfile.gettempdir()),
+            )
+            completed = subprocess.run(
+                [tool, "-p", profile, "/usr/bin/true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        else:
+            probe = [
+                tool,
+                "--die-with-parent",
+                "--unshare-user",
+                "--unshare-net",
+                "--unshare-pid",
+                "--cap-add",
+                "CAP_NET_ADMIN",
+            ]
+            for root in ("/usr", "/lib", "/lib64", "/bin", "/sbin"):
+                _append_bind(probe, Path(root))
+            true_path = (
+                "/usr/bin/true" if Path("/usr/bin/true").exists() else "/bin/true"
+            )
+            completed = subprocess.run(
+                [*probe, true_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CommandSandboxUnavailableError(
+            f"smart-approve OS sandbox could not start: {exc}"
+        ) from exc
+    if completed.returncode != 0:
+        raise CommandSandboxUnavailableError(
+            f"smart-approve OS sandbox could not start its platform probe "
+            f"(exit status {completed.returncode})"
+        )
+
+
+async def prepare_sandboxed_invocation(
+    argv: Sequence[str],
+    *,
+    workspace_roots: Sequence[Path],
+    cwd: Path,
+    env: Mapping[str, str],
+    policy: CommandSandboxPolicy,
+    use_system_trust_store: bool = False,
+    client_certificate: ClientCertificate | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Wrap ``argv`` in the host sandbox and return its adjusted environment."""
+    await asyncio.to_thread(validate_command_sandbox_host)
+    bridge = (
+        await _network_bridge(
+            policy.proxy_url,
+            unix_socket=sys.platform.startswith("linux"),
+            use_system_trust_store=use_system_trust_store,
+            client_certificate=client_certificate,
+        )
+        if policy.proxy_url
+        else None
+    )
+    sandbox_env = _sandbox_environment(env, bridge)
+    if sys.platform == "darwin":
+        return await asyncio.to_thread(
+            _darwin_invocation,
+            argv,
+            workspace_roots=workspace_roots,
+            env=sandbox_env,
+            policy=policy,
+            network_port=None if bridge is None else bridge.tcp_port,
+        )
+    socket_path = "" if bridge is None else bridge.unix_socket
+    if bridge is not None:
+        parsed = urlsplit(bridge.client_url)
+        host = parsed.hostname or "127.0.0.1"
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = parsed.username
+            if parsed.password is not None:
+                userinfo += f":{parsed.password}"
+            userinfo += "@"
+        bridge = SandboxNetworkEndpoints(
+            tcp_port=bridge.tcp_port,
+            unix_socket=bridge.unix_socket,
+            client_url=urlunsplit((
+                "http",
+                f"{userinfo}{host}:{_LINUX_INNER_PROXY_PORT}",
+                "",
+                "",
+                "",
+            )),
+        )
+        sandbox_env = _sandbox_environment(env, bridge)
+    return await asyncio.to_thread(
+        _linux_invocation,
+        argv,
+        workspace_roots=workspace_roots,
+        cwd=cwd,
+        env=sandbox_env,
+        policy=policy,
+        unix_socket=socket_path,
+        bridge_enabled=bridge is not None,
+    )
+
+
+def _darwin_invocation(
+    argv: Sequence[str],
+    *,
+    workspace_roots: Sequence[Path],
+    env: dict[str, str],
+    policy: CommandSandboxPolicy,
+    network_port: int | None,
+) -> tuple[list[str], dict[str, str]]:
+    # One empty scratch directory per command, never the user's shared temp
+    # root: temporary files are operational scratch, not a read grant over
+    # everything else the user or another application left there.
+    temporary_root = Path(tempfile.mkdtemp(prefix="vibe-sandbox-")).resolve()
+    temporary_root.chmod(0o700)
+    env["TMPDIR"] = str(temporary_root)
+    profile = _seatbelt_profile(
+        workspace_roots=workspace_roots,
+        writable_paths=policy.writable_paths,
+        writable_files=policy.writable_files,
+        hidden_patterns=policy.hidden_patterns,
+        network_port=network_port,
+        temporary_root=temporary_root,
+    )
+    return [
+        str(shutil.which("sandbox-exec") or "sandbox-exec"),
+        "-p",
+        profile,
+        *argv,
+    ], env
+
+
+def _linux_invocation(
+    argv: Sequence[str],
+    *,
+    workspace_roots: Sequence[Path],
+    cwd: Path,
+    env: dict[str, str],
+    policy: CommandSandboxPolicy,
+    unix_socket: str,
+    bridge_enabled: bool,
+) -> tuple[list[str], dict[str, str]]:
+    inner_argv = _linux_inner_argv(
+        argv, bridge_enabled=bridge_enabled, unix_socket=unix_socket
+    )
+    return (
+        _bubblewrap_argv(
+            inner_argv,
+            workspace_roots=workspace_roots,
+            writable_paths=policy.writable_paths,
+            writable_files=policy.writable_files,
+            hidden_patterns=policy.hidden_patterns,
+            unix_socket=unix_socket,
+            env=env,
+            cwd=cwd,
+        ),
+        env,
+    )
+
+
+def sandboxed_exec_line(argv: Sequence[str]) -> str:
+    """A POSIX shell line replacing the shell with the sandbox launcher."""
+    return "exec " + shlex.join(argv)
+
+
 def _sandbox_environment(
     env: Mapping[str, str], bridge: SandboxNetworkEndpoints | None
 ) -> dict[str, str]:
@@ -561,3 +767,11 @@ raise SystemExit(child.returncode)
 """
 
 
+__all__ = [
+    "CommandSandboxPolicy",
+    "CommandSandboxPolicySource",
+    "CommandSandboxUnavailableError",
+    "prepare_sandboxed_invocation",
+    "sandboxed_exec_line",
+    "validate_command_sandbox_host",
+]

@@ -145,6 +145,8 @@ async def test_linux_invocation_uses_network_namespace_and_fail_closed_globs(
     # Even without a proxy the inner bootstrap runs so loopback is up for
     # localhost-only integration tests inside the fresh network namespace.
     assert argv[-1] == "0"
+    chdir = argv.index("--chdir")
+    assert argv[chdir + 3 : chdir + 6] == ["-I", "-S", "-c"]
     workspace_bind = argv.index("--bind")
     assert argv[workspace_bind + 1 : workspace_bind + 3] == [
         str(tmp_path),
@@ -207,6 +209,18 @@ async def test_linux_launch_does_not_recreate_a_deleted_writable_grant(
     )
 
     assert not deleted.exists()
+
+
+def test_frozen_linux_bootstrap_uses_the_internal_acp_helper(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "executable", "/opt/vibe-acp/vibe-acp")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+    argv = os_sandbox._linux_inner_argv(
+        ["/bin/sh", "-c", "pwd"], bridge_enabled=False, unix_socket="/socket"
+    )
+
+    assert argv[:2] == ["/opt/vibe-acp/vibe-acp", os_sandbox.OS_SANDBOX_HELPER_FLAG]
+    assert argv[-1] == "0"
 
 
 def test_runtime_config_refuses_to_open_on_an_unsupported_platform(monkeypatch) -> None:

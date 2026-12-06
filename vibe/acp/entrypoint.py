@@ -104,6 +104,13 @@ def main() -> None:
 
         background_worker_main(sys.argv[1:])
         return
+    if sys.argv[1:2] == ["--internal-os-sandbox-helper"]:
+        from mistralai_vibe_local_harness.vibe._os_sandbox import (
+            linux_sandbox_helper_main,
+        )
+
+        linux_sandbox_helper_main(sys.argv[2:])
+        return
     if sys.argv[1:2] == [SETUP_APP_SERVER_FLAG]:
         from vibe.app_server.stdio import main as app_server_main
 

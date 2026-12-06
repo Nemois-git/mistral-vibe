@@ -549,18 +549,30 @@ def _seatbelt_profile(
     return "\n".join(lines)
 
 
+OS_SANDBOX_HELPER_FLAG = "--internal-os-sandbox-helper"
+
+
+def linux_sandbox_helper_main(args: Sequence[str]) -> None:
+    sys.argv = [sys.argv[0], *args]
+    exec(
+        compile(_LINUX_FORWARDER, "<linux-sandbox-helper>", "exec"),
+        {"__name__": "__main__"},
+    )
+
+
 def _linux_inner_argv(
     argv: Sequence[str], *, bridge_enabled: bool, unix_socket: str
 ) -> list[str]:
-    return [
-        str(Path(sys.executable).resolve()),
-        "-c",
-        _LINUX_FORWARDER,
+    helper_args = [
         unix_socket,
         str(_LINUX_INNER_PROXY_PORT),
         json.dumps(list(argv)),
         "1" if bridge_enabled else "0",
     ]
+    executable = str(Path(sys.executable).resolve())
+    if getattr(sys, "frozen", False):
+        return [executable, OS_SANDBOX_HELPER_FLAG, *helper_args]
+    return [executable, "-I", "-S", "-c", _LINUX_FORWARDER, *helper_args]
 
 
 def _append_bind(args: list[str], source: Path, *, writable: bool = False) -> None:
@@ -655,6 +667,13 @@ def _bubblewrap_argv(
         system_roots.append(base_prefix)
     for root in system_roots:
         _append_bind(args, root)
+    executable = Path(sys.executable).resolve()
+    if not any(
+        executable.is_relative_to(root) for root in system_roots if root.exists()
+    ):
+        _append_bind(
+            args, executable.parent if getattr(sys, "frozen", False) else executable
+        )
     for filename in ("passwd", "group", "nsswitch.conf", "resolv.conf", "hosts"):
         _append_bind(args, Path("/etc") / filename)
     _append_bind(args, Path("/etc/ssl"))

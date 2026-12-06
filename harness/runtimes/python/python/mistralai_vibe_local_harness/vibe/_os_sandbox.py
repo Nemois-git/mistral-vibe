@@ -27,6 +27,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from mistralai_vibe_local_harness.vibe._ssl import (
@@ -248,6 +249,7 @@ def _darwin_invocation(
         network_port=network_port,
         temporary_root=temporary_root,
     )
+    _register_scratch_dir(temporary_root)
     return [
         str(shutil.which("sandbox-exec") or "sandbox-exec"),
         "-p",
@@ -603,6 +605,39 @@ async def _pipe_stream(
             writer.write_eof()
         except (ConnectionError, OSError):
             pass
+
+
+_SCRATCH_DIRS: set[Path] = set()
+_SCRATCH_LOCK = threading.Lock()
+_SCRATCH_ATEXIT_REGISTERED = False
+
+
+def _cleanup_scratch_dirs() -> None:
+    with _SCRATCH_LOCK:
+        paths = tuple(_SCRATCH_DIRS)
+        _SCRATCH_DIRS.clear()
+    for path in paths:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _register_scratch_dir(path: Path) -> None:
+    global _SCRATCH_ATEXIT_REGISTERED
+    with _SCRATCH_LOCK:
+        if not _SCRATCH_ATEXIT_REGISTERED:
+            atexit.register(_cleanup_scratch_dirs)
+            _SCRATCH_ATEXIT_REGISTERED = True
+        _SCRATCH_DIRS.add(path)
+
+
+def cleanup_sandbox_scratch(path: str | None) -> None:
+    if not path:
+        return
+    scratch = Path(path)
+    with _SCRATCH_LOCK:
+        if scratch not in _SCRATCH_DIRS:
+            return
+        _SCRATCH_DIRS.remove(scratch)
+    shutil.rmtree(scratch, ignore_errors=True)
 
 
 _SANDBOX_STATE_DIRS: set[Path] = set()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 import re
@@ -11,13 +12,21 @@ from typing import cast
 
 import pytest
 
-from mistralai_vibe_local_harness.vibe import _os_sandbox as os_sandbox, _runtime_config
+from mistralai_vibe_local_harness.vibe import (
+    _os_sandbox as os_sandbox,
+    _runtime_config,
+    _shell_tools,
+)
 from mistralai_vibe_local_harness.vibe._os_sandbox import (
     CommandSandboxPolicy,
     CommandSandboxUnavailableError,
     prepare_sandboxed_invocation,
     validate_command_sandbox_host,
 )
+from mistralai_vibe_local_harness.vibe._processes._manager import (
+    ProcessTerminalSnapshot,
+)
+from mistralai_vibe_local_harness.vibe._runtime import DurableSessionRuntime
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from vibe.app_server._unified_permissions import UnifiedPermissionResolver
@@ -234,6 +243,71 @@ async def test_macos_invocation_hides_denied_paths_and_filters_network(
     assert "@127.0.0.1:" in env["HTTP_PROXY"]
     assert env["HTTPS_PROXY"] == env["HTTP_PROXY"]
     assert env["NO_PROXY"] == ""
+
+
+@pytest.mark.asyncio
+async def test_foreground_command_cleanup_removes_macos_scratch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    os_sandbox._register_scratch_dir(scratch)
+
+    async def fake_prepare(argv, **_kwargs):
+        return argv, {"TMPDIR": str(scratch)}
+
+    async def fake_spawn(*_args, **_kwargs):
+        return object()
+
+    async def fake_collect(*_args, **_kwargs):
+        return {
+            "command": "true",
+            "stdout": "",
+            "stderr": "",
+            "returncode": 0,
+            "was_truncated": False,
+        }
+
+    monkeypatch.setattr(_shell_tools, "prepare_sandboxed_invocation", fake_prepare)
+    monkeypatch.setattr(_shell_tools._sandbox_helper, "spawn_shell", fake_spawn)
+    monkeypatch.setattr(_shell_tools._sandbox_helper, "collect_bash", fake_collect)
+    config = LocalRuntimeAdapterConfig(command_sandbox=lambda: CommandSandboxPolicy())
+
+    await _shell_tools.run_bash(_shell_tools.BashArgs(command="true"), config)
+
+    assert not scratch.exists()
+
+
+@pytest.mark.asyncio
+async def test_background_process_terminal_snapshot_removes_macos_scratch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    os_sandbox._register_scratch_dir(scratch)
+    runtime = object.__new__(DurableSessionRuntime)
+    runtime._process_sandbox_scratch = {"process-test": str(scratch)}
+    runtime._terminal_tasks = {}
+    runtime._pending_terminal_snapshots = {}
+    runtime._terminal_retry_wakeup = asyncio.Event()
+    monkeypatch.setattr(runtime, "_schedule_terminal_snapshot", lambda _snapshot: None)
+
+    runtime.submit_terminal_snapshot(
+        ProcessTerminalSnapshot(
+            process_id="process-test",
+            pty_backend="posix",
+            started_at="2026-01-01T00:00:00Z",
+            finished_at="2026-01-01T00:00:01Z",
+            status="completed",
+            exit_code=0,
+            output_available=True,
+        )
+    )
+
+    async with asyncio.timeout(1):
+        while scratch.exists():
+            await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio

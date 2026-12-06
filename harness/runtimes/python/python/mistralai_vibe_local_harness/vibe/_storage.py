@@ -847,6 +847,7 @@ class PreparedProcessStartV1(_StoredModel):
     command_environment: Literal["unix", "git_bash", "powershell"]
     created_at: Timestamp
     sandbox_writable_files: tuple[str, ...] = ()
+    sandbox_scratch_dir: str | None = None
 
 
 class ManagedProcessV1(_StoredModel):
@@ -865,6 +866,7 @@ class ManagedProcessV1(_StoredModel):
     created_at: Timestamp
     started_at: Timestamp | None
     finished_at: Timestamp | None
+    sandbox_scratch_dir: str | None = None
 
     @model_validator(mode="after")
     def validate_lifecycle(self) -> Self:  # noqa: PLR0912 - one branch per lifecycle invariant

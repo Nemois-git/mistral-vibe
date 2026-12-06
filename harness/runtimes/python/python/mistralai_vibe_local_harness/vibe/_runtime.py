@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
+import sys
 import time
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, cast
 
@@ -143,6 +144,7 @@ from mistralai_vibe_local_harness.vibe._observability import (
     record_session_operation,
 )
 from mistralai_vibe_local_harness.vibe._os_sandbox import (
+    cleanup_sandbox_scratch,
     prepare_sandboxed_invocation,
     sandboxed_exec_line,
 )
@@ -521,6 +523,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._process_start_barriers: dict[
             str, asyncio.Future[Literal["accepted", "failed"]]
         ] = {}
+        self._process_sandbox_scratch: dict[str, str] = {}
         self._terminal_tasks: dict[str, asyncio.Task[None]] = {}
         self._pending_terminal_snapshots: dict[str, ProcessTerminalSnapshot] = {}
         self._pending_process_action_results: dict[
@@ -2087,6 +2090,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
 
     def submit_terminal_snapshot(self, snapshot: ProcessTerminalSnapshot) -> None:
+        scratch = self._process_sandbox_scratch.pop(snapshot.process_id, None)
+        if scratch is not None:
+            asyncio.create_task(
+                asyncio.to_thread(cleanup_sandbox_scratch, scratch),
+                name=f"process-scratch-cleanup-{snapshot.process_id[-8:]}",
+            )
         existing = self._terminal_tasks.get(snapshot.process_id)
         if existing is not None and not existing.done():
             return
@@ -4802,7 +4811,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         except ProcessManagerError as error:
             return process_failed(action, manager_error(error))
 
-    async def _start_process(
+    async def _start_process(  # noqa: PLR0914, PLR0915 - launch preparation and failure cleanup share one scope
         self,
         durable: RuntimeActionV1,
         action: RustRuntimeBuiltinToolCallAction,
@@ -4854,7 +4863,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     )
                 )
             policy = await asyncio.to_thread(config.command_sandbox)
-            argv, _sandbox_env = await prepare_sandboxed_invocation(
+            argv, sandbox_env = await prepare_sandboxed_invocation(
                 [start_request.shell, "-c", start_request.command],
                 workspace_roots=config.workspace.roots,
                 cwd=start_request.cwd,
@@ -4866,20 +4875,27 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 use_system_trust_store=config.enable_system_trust_store,
                 client_certificate=config.client_certificate,
             )
+            scratch = sandbox_env.get("TMPDIR") if sys.platform == "darwin" else None
+            if scratch != prepared.sandbox_scratch_dir:
+                prepared = prepared.model_copy(update={"sandbox_scratch_dir": scratch})
+            if scratch is not None:
+                self._process_sandbox_scratch[request.process_id] = scratch
             start_request = replace(
-                start_request, command=sandboxed_exec_line(argv), env=host_env
+                start_request,
+                command=sandboxed_exec_line(argv),
+                env=host_env,
             )
         self._start_barrier(request.process_id)
         digest = process_request_sha256(request)
-        durable = await self._dispatch_process_operation(
-            durable,
-            action,
-            process_id=request.process_id,
-            digest=digest,
-            prepared=prepared,
-            manager=manager,
-        )
         try:
+            durable = await self._dispatch_process_operation(
+                durable,
+                action,
+                process_id=request.process_id,
+                digest=digest,
+                prepared=prepared,
+                manager=manager,
+            )
             started = await manager.start(action.action_id, digest, start_request)
         except ProcessManagerError as error:
             if error.details.get("stage") == "post_spawn":
@@ -4891,6 +4907,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                         start_outcome="failed",
                         failure_stage="post_spawn",
                     )
+            scratch = self._process_sandbox_scratch.pop(request.process_id, None)
+            await asyncio.to_thread(cleanup_sandbox_scratch, scratch)
+            raise
+        except BaseException:
+            scratch = self._process_sandbox_scratch.pop(request.process_id, None)
+            await asyncio.to_thread(cleanup_sandbox_scratch, scratch)
             raise
         running = ManagedProcessV1(
             process_id=prepared.process_id,
@@ -4908,6 +4930,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             created_at=prepared.created_at,
             started_at=started.started_at,
             finished_at=None,
+            sandbox_scratch_dir=prepared.sandbox_scratch_dir,
         )
         try:
             existing = await self._find_process(request.process_id)
@@ -4927,6 +4950,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             await self._record_started_process(
                 prepared, snapshot, start_outcome="failed", failure_stage="persistence"
             )
+            scratch = self._process_sandbox_scratch.pop(request.process_id, None)
+            await asyncio.to_thread(cleanup_sandbox_scratch, scratch)
             raise ProcessActionError(
                 process_error(
                     "process_start_failed",
@@ -5234,6 +5259,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             created_at=prepared.created_at,
             started_at=snapshot.started_at,
             finished_at=snapshot.finished_at,
+            sandbox_scratch_dir=prepared.sandbox_scratch_dir,
         )
         async with self._lock:
             self._guard_open()
@@ -5412,6 +5438,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             created_at=prepared.created_at,
             started_at=None,
             finished_at=_timestamp(prepared.created_at),
+            sandbox_scratch_dir=prepared.sandbox_scratch_dir,
         )
         async with self._lock:
             self._guard_open()
@@ -5902,6 +5929,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         }
         reserved_process_ids: set[str] = set()
         for durable in stored.runtime_state.actions:
+            prepared = durable.prepared_process_start
+            if prepared is not None and prepared.sandbox_scratch_dir is not None:
+                self._process_sandbox_scratch[prepared.process_id] = (
+                    prepared.sandbox_scratch_dir
+                )
             if durable.kind != "process" or durable.action_id not in pending_action_ids:
                 continue
             action = _ACTION_ADAPTER.validate_python(durable.request)
@@ -5921,6 +5953,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             for notification in stored.runtime_state.submitted_process_notifications
         }
         for process in stored.runtime_state.processes:
+            if process.status == "running" and process.sandbox_scratch_dir is not None:
+                self._process_sandbox_scratch[process.process_id] = (
+                    process.sandbox_scratch_dir
+                )
             if (
                 process.process_id in notified
                 or process.process_id in reserved_process_ids

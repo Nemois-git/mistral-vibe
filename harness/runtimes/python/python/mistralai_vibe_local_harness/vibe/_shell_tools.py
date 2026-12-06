@@ -25,7 +25,10 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.vibe import _sandbox_helper
-from mistralai_vibe_local_harness.vibe._os_sandbox import prepare_sandboxed_invocation
+from mistralai_vibe_local_harness.vibe._os_sandbox import (
+    cleanup_sandbox_scratch,
+    prepare_sandboxed_invocation,
+)
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
@@ -166,6 +169,7 @@ class ShellSession:
 class SpawnedShell:
     process: _sandbox_helper.ShellProcess
     output_encoding: str
+    sandbox_scratch: str | None = None
 
 
 class BashArgs(BaseModel):
@@ -235,15 +239,18 @@ async def run_bash(
     spawned = await _spawn_bash_command(
         args.command, config, creatable_files=creatable_files
     )
-    return BashResult.model_validate(
-        await _sandbox_helper.collect_bash(
-            spawned.process,
-            command=args.command,
-            timeout_seconds=args.timeout_seconds,
-            output_encoding=spawned.output_encoding,
-            timeout_advice=timeout_advice or "",
+    try:
+        return BashResult.model_validate(
+            await _sandbox_helper.collect_bash(
+                spawned.process,
+                command=args.command,
+                timeout_seconds=args.timeout_seconds,
+                output_encoding=spawned.output_encoding,
+                timeout_advice=timeout_advice or "",
+            )
         )
-    )
+    finally:
+        await asyncio.to_thread(cleanup_sandbox_scratch, spawned.sandbox_scratch)
 
 
 async def _run_bash_in_sandbox(
@@ -367,6 +374,7 @@ async def _spawn_bash_command(
         )
         env = _sandbox_helper.shell_env(login.env, {}, windows=False)
         argv = [*argv[:-1], login.command(argv[-1])]
+    scratch = None
     if config.command_sandbox is not None:
         policy = await asyncio.to_thread(config.command_sandbox)
         argv, env = await prepare_sandboxed_invocation(
@@ -379,10 +387,17 @@ async def _spawn_bash_command(
             use_system_trust_store=config.enable_system_trust_store,
             client_certificate=config.client_certificate,
         )
-    process = await _sandbox_helper.spawn_shell(
-        argv, cwd=str(config.workspace.cwd), env=env
+        scratch = env.get("TMPDIR") if sys.platform == "darwin" else None
+    try:
+        process = await _sandbox_helper.spawn_shell(
+            argv, cwd=str(config.workspace.cwd), env=env
+        )
+    except BaseException:
+        await asyncio.to_thread(cleanup_sandbox_scratch, scratch)
+        raise
+    return SpawnedShell(
+        process=process, output_encoding="utf-8", sandbox_scratch=scratch
     )
-    return SpawnedShell(process=process, output_encoding="utf-8")
 
 
 def _shell_argv(

@@ -97,7 +97,7 @@ def resolve_path_permission(
     """
     file_str = str(_make_absolute(path_str, workspace.cwd).resolve())
 
-    for pattern in _with_resolved_path_globs(denylist):
+    for pattern in with_resolved_path_globs(denylist):
         if fnmatch.fnmatch(file_str, pattern):
             return PermissionContext(permission=ToolPermission.NEVER)
 
@@ -108,7 +108,7 @@ def resolve_path_permission(
     return None
 
 
-def _with_resolved_path_globs(patterns: Iterable[str]) -> list[str]:
+def with_resolved_path_globs(patterns: Iterable[str]) -> list[str]:
     """The globs, plus each absolute glob with the links in its literal prefix followed.
 
     Deny entries must cover every spelling allowlist grants match, or ``/tmp/secret``

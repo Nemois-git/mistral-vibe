@@ -7480,6 +7480,7 @@ async def test_smart_approve_mode_sets_gated_tools_to_classify(
     assert tool_modes["process.start"] == "classify"
     # Provided/MCP tools are gated by the classifier under smart approve too.
     assert adapter_config.provided_tool_mode == "classify"
+    assert adapter_config.command_sandbox is not None
     # The mode contributes no binding of its own, and `hooks.bindings` carries only
     # the builtins: the lazy AGENTS.md injection (whose handler rides the
     # Host-global registry instead) plus the user's.
@@ -16947,6 +16948,13 @@ def test_shell_telemetry_names_the_drive_spellings_a_command_uses(
             "never",
             "smart",
             "classifier_deny",
+            None,
+        ),
+        (
+            _gate_event("os_sandbox_allow", action_id="1"),
+            "always",
+            "smart",
+            "os_sandbox_allow",
             None,
         ),
         (None, "always", "config", "tool_policy", None),

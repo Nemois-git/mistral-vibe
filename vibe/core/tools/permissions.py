@@ -69,6 +69,10 @@ class PermissionStore:
         if rule in self._rules:
             self._rules.remove(rule)
 
+    @property
+    def rules(self) -> tuple[ApprovedRule, ...]:
+        return tuple(self._rules)
+
     def covers(self, tool_name: str, rp: RequiredPermission) -> bool:
         return self.covering_rule(tool_name, rp) is not None
 

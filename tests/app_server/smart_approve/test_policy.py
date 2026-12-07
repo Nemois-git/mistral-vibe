@@ -55,6 +55,9 @@ def _rules(
     shell_read_allowlisted: bool = False,
     secret_dump: str | None = None,
     powershell: bool = False,
+    explicit_ask: bool = False,
+    os_sandboxed: bool = False,
+    sandbox_network_open: bool = False,
 ) -> RuleOutcome:
     return RuleOutcome(
         allowed_by=allowed_by,
@@ -65,6 +68,9 @@ def _rules(
         shell_read_allowlisted=shell_read_allowlisted,
         secret_dump=secret_dump,
         powershell=powershell,
+        explicit_ask=explicit_ask,
+        os_sandboxed=os_sandboxed,
+        sandbox_network_open=sandbox_network_open,
     )
 
 
@@ -498,6 +504,71 @@ def test_a_call_the_rules_allow_runs_without_the_classifier() -> None:
     assert classifier.requests == []
     assert answer.decision == Allow("Auto-approved: allowed by your permission rules")
     assert answer.record is None
+
+
+def test_a_closed_network_sandboxed_command_runs_without_the_classifier() -> None:
+    """The OS boundary, not a model verdict, answers for a contained shell command."""
+    policy, classifier = _policy_with_classifier([])
+
+    answer = _decide(policy, _call("make test"), _rules(os_sandboxed=True))
+
+    assert classifier.requests == []
+    assert answer.decision == Allow("Auto-approved: contained by the OS sandbox")
+    assert answer.record is None
+
+
+def test_an_open_network_sandboxed_command_is_still_classified() -> None:
+    """A proxy offers a network route but no domain policy, so semantics still matter."""
+    policy, classifier = _policy_with_classifier([_SAFE])
+
+    answer = _decide(
+        policy,
+        _call("curl https://example.com"),
+        _rules(os_sandboxed=True, sandbox_network_open=True),
+    )
+
+    assert len(classifier.requests) == 1
+    assert answer.decision == Allow("Auto-approved: lists files")
+
+
+def test_a_sensitive_sandboxed_command_is_still_classified() -> None:
+    """An explicit ask rule, like Claude's, beats sandbox-backed automatic approval."""
+    policy, classifier = _policy_with_classifier([_SAFE])
+
+    answer = _decide(
+        policy, _call("sudo ls"), _rules(explicit_ask=True, os_sandboxed=True)
+    )
+
+    assert len(classifier.requests) == 1
+    assert answer.decision == Allow("Auto-approved: lists files")
+
+
+def test_a_guarded_sandboxed_command_is_still_classified() -> None:
+    """The sandbox never overrides protected-path, write, push or secret guards."""
+    policy, classifier = _policy_with_classifier([_SAFE])
+
+    answer = _decide(
+        policy,
+        _call("cat ~/.zshrc"),
+        _rules(os_sandboxed=True, shell_read_allowlisted=True, secret_dump=_ZSHRC_DUMP),
+    )
+
+    assert len(classifier.requests) == 1
+    assert answer.decision == AskUser(f"This command {_ZSHRC_DUMP}.")
+
+
+def test_a_file_write_tool_is_not_sandbox_auto_allowed() -> None:
+    """Devin/Claude-style containment covers shell commands, not direct file tools."""
+    policy, classifier = _policy_with_classifier([_SAFE])
+
+    answer = _decide(
+        policy,
+        _call(tool="file_system.write_file", args={"path": "x", "content": "y"}),
+        _rules(os_sandboxed=True),
+    )
+
+    assert len(classifier.requests) == 1
+    assert answer.decision == Allow("Auto-approved: lists files")
 
 
 def test_a_process_read_the_rules_allow_shows_no_note_and_keeps_the_streak() -> None:

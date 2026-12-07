@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from pathlib import Path
 
 from pydantic import JsonValue
 import pytest
@@ -13,13 +14,21 @@ import pytest
 from mistralai_vibe_local_harness.protocol import (
     RustRuntimeBuiltinToolCall,
     RustRuntimeBuiltinToolCallAction,
+    RustToolSucceededEvent,
+    RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject
-from mistralai_vibe_local_harness.vibe import ApprovalGrant, LocalRuntimeAdapterConfig
+from mistralai_vibe_local_harness.vibe import (
+    ApprovalGrant,
+    LocalRuntimeAdapterConfig,
+    _runtime_config,
+)
+import mistralai_vibe_local_harness.vibe._local_actions as local_actions_module
 from mistralai_vibe_local_harness.vibe._local_actions import (
     HookHandlers,
     _LocalActionState,
 )
+from mistralai_vibe_local_harness.vibe._os_sandbox import CommandSandboxPolicy
 from mistralai_vibe_local_harness.vibe._permissions import PermissionOutcome, PushHold
 from vibe.app_server.smart_approve import SmartApprovePolicy, SmartApproveSessions
 from vibe.app_server.smart_approve._local import LocalToolPolicy
@@ -191,6 +200,143 @@ def test_with_the_switch_on_a_rules_ask_push_hold_escalates_instead_of_denying()
     assert asked == [("Force-pushes to main are always asked about.", "guard", False)]
 
 
+def test_with_the_switch_on_a_closed_network_sandbox_skips_the_classifier(
+    monkeypatch,
+) -> None:
+    """The runtime reports the sandbox boundary; the policy answers from it."""
+    monkeypatch.setattr(_runtime_config, "validate_command_sandbox_host", lambda: None)
+    gate_events: list[JsonObject] = []
+    classifier = _CountingSafe()
+
+    async def approve(
+        _action: object,
+        _reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        raise AssertionError("the sandboxed call must not ask the user")
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(decision="ask")
+
+    policy = LocalToolPolicy(
+        SmartApprovePolicy(classifier, _NoTelemetry(), SmartApproveSessions()),
+        lambda: "s",
+    )
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "classify"},
+        permission_resolver=resolve,
+        tool_policy=policy,
+        command_sandbox=lambda: CommandSandboxPolicy(),
+    )
+    state = _LocalActionState(config, approve, None, HookHandlers())
+    state.bind_gate_sink(gate_events.append, lambda action_id, _turn_id: action_id)
+
+    result = asyncio.run(state._classify_gate(_bash("make test", "a0")))
+
+    assert result is None
+    assert classifier.calls == 0
+    assert gate_events[0]["approval_reason"] == "os_sandbox_allow"
+    assert state._approval_notes["a0"] == "Auto-approved: contained by the OS sandbox"
+
+
+def test_the_runtime_classifier_path_also_uses_a_closed_network_sandbox(
+    monkeypatch,
+) -> None:
+    """The in-runtime Smart Approve path skips the same call without a policy."""
+    monkeypatch.setattr(_runtime_config, "validate_command_sandbox_host", lambda: None)
+    gate_events: list[JsonObject] = []
+
+    async def classify_never(*args: object, **kwargs: object) -> object:
+        raise AssertionError("the sandboxed call must not reach the classifier")
+
+    monkeypatch.setattr(
+        "mistralai_vibe_local_harness.vibe._local_actions.classify_tool_call",
+        classify_never,
+    )
+
+    async def approve(
+        _action: object,
+        _reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        raise AssertionError("the sandboxed call must not ask the user")
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(decision="ask")
+
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "classify"},
+        permission_resolver=resolve,
+        command_sandbox=lambda: CommandSandboxPolicy(),
+    )
+    state = _LocalActionState(config, approve, None, HookHandlers())
+    state.bind_gate_sink(gate_events.append, lambda action_id, _turn_id: action_id)
+
+    result = asyncio.run(state._classify_gate(_bash("make test", "a0")))
+
+    assert result is None
+    assert gate_events[0]["approval_reason"] == "os_sandbox_allow"
+    assert state._approval_notes["a0"] == "Auto-approved: contained by the OS sandbox"
+
+
+def test_a_one_time_shell_write_reaches_foreground_and_process_launches(
+    monkeypatch,
+) -> None:
+    outside = Path("/etc/vibe-approved-write")
+    captured: list[tuple[Path, ...]] = []
+
+    async def fake_execute(
+        action: RustRuntimeBuiltinToolCallAction,
+        _config: LocalRuntimeAdapterConfig,
+        *,
+        session: object,
+        timeout_advice: str,
+        creatable_files: tuple[Path, ...],
+    ) -> RustToolSucceededEvent:
+        captured.append(creatable_files)
+        return RustToolSucceededEvent(
+            action_id=action.action_id,
+            call_id=action.call_id,
+            result=RustToolSuccessResult(),
+        )
+
+    monkeypatch.setattr(local_actions_module, "execute_shell_tool", fake_execute)
+
+    async def approve(
+        _action: object,
+        _reason: str | None,
+        _required: tuple[JsonObject, ...],
+        *,
+        can_remember: bool,
+        gate: str,
+    ) -> ApprovalGrant:
+        return ApprovalGrant.ONCE
+
+    async def resolve(_tool: str, _arguments: JsonObject) -> PermissionOutcome:
+        return PermissionOutcome(decision="ask", shell_write_paths=(outside,))
+
+    config = LocalRuntimeAdapterConfig(
+        tool_modes={"file_system.bash": "ask"}, permission_resolver=resolve
+    )
+
+    foreground = _LocalActionState(config, approve, None, HookHandlers())
+    asyncio.run(foreground.execute(_bash("echo x > /etc/vibe-approved-write", "a0")))
+    process = _LocalActionState(config, approve, None, HookHandlers())
+    event, process_files = asyncio.run(
+        process.gate_process_call(_bash("echo x > /etc/vibe-approved-write", "a1"))
+    )
+
+    assert captured == [(outside,)]
+    assert event is None
+    assert process_files == (outside,)
+
+
 async def _gate(
     command: str, outcome: PermissionOutcome, answer: ApprovalGrant, *, times: int
 ) -> list[tuple[str | None, str, bool]]:
@@ -237,6 +383,17 @@ def _bash(command: str, action_id: str) -> RustRuntimeBuiltinToolCallAction:
 
 class _Safe:
     async def classify(self, request: ClassificationRequest) -> Classification:
+        return Classification(
+            ClassificationVerdict.ALLOW, ClassificationTier.FAST, "reads"
+        )
+
+
+class _CountingSafe:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def classify(self, request: ClassificationRequest) -> Classification:
+        self.calls += 1
         return Classification(
             ClassificationVerdict.ALLOW, ClassificationTier.FAST, "reads"
         )

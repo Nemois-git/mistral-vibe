@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 from typing import cast
 
@@ -24,6 +25,10 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.vibe import _sandbox_helper
+from mistralai_vibe_local_harness.vibe._os_sandbox import (
+    cleanup_sandbox_scratch,
+    prepare_sandboxed_invocation,
+)
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
@@ -164,6 +169,7 @@ class ShellSession:
 class SpawnedShell:
     process: _sandbox_helper.ShellProcess
     output_encoding: str
+    sandbox_scratch: str | None = None
 
 
 class BashArgs(BaseModel):
@@ -186,6 +192,7 @@ async def execute_shell_tool(
     *,
     session: ShellSession | None = None,
     timeout_advice: str | None = None,
+    creatable_files: tuple[Path, ...] = (),
 ) -> RustToolSucceededEvent | RustToolFailedEvent:
     """Run a bash tool call, in ``session`` when given; see ``ShellSession``.
 
@@ -200,6 +207,7 @@ async def execute_shell_tool(
             config,
             session=session,
             timeout_advice=timeout_advice,
+            creatable_files=creatable_files,
         )
         return _succeeded(action, result.model_dump(mode="json"))
     except asyncio.CancelledError:
@@ -214,6 +222,7 @@ async def run_bash(
     *,
     session: ShellSession | None = None,
     timeout_advice: str | None = None,
+    creatable_files: tuple[Path, ...] = (),
 ) -> BashResult:
     """Run a bash command where the workspace lives.
 
@@ -227,16 +236,21 @@ async def run_bash(
         return await _run_bash_in_sandbox(
             args, config, config.sandbox, session=session, timeout_advice=timeout_advice
         )
-    spawned = await _spawn_bash_command(args.command, config)
-    return BashResult.model_validate(
-        await _sandbox_helper.collect_bash(
-            spawned.process,
-            command=args.command,
-            timeout_seconds=args.timeout_seconds,
-            output_encoding=spawned.output_encoding,
-            timeout_advice=timeout_advice or "",
-        )
+    spawned = await _spawn_bash_command(
+        args.command, config, creatable_files=creatable_files
     )
+    try:
+        return BashResult.model_validate(
+            await _sandbox_helper.collect_bash(
+                spawned.process,
+                command=args.command,
+                timeout_seconds=args.timeout_seconds,
+                output_encoding=spawned.output_encoding,
+                timeout_advice=timeout_advice or "",
+            )
+        )
+    finally:
+        await asyncio.to_thread(cleanup_sandbox_scratch, spawned.sandbox_scratch)
 
 
 async def _run_bash_in_sandbox(
@@ -339,17 +353,19 @@ async def _read_sandbox_login_env(
 
 
 async def _spawn_bash_command(
-    command: str, config: LocalRuntimeAdapterConfig
+    command: str,
+    config: LocalRuntimeAdapterConfig,
+    *,
+    creatable_files: tuple[Path, ...] = (),
 ) -> SpawnedShell:
     env = _shell_env(config.env)
     argv = _shell_argv(command, config, env)
-    if config.command_environment == "unix":
+    if config.command_environment == "unix" and config.command_sandbox is None:
         # The login profile is read once, not by a login shell per command,
-        # and before the command starts, outside its timeout. It runs with
-        # this process's environment and ``config.env``, the base a sandbox
-        # command gets from its sandbox; a bash call has no variables of its
-        # own. The fixed non-interactive settings win over what it sets. The
-        # command first sources the functions and aliases the profile defined.
+        # and before the command starts, outside its timeout. Under Smart
+        # Approve's OS sandbox it must not run on the host: profile code is
+        # command code too, so sandboxed commands start without it rather than
+        # trusting it outside the kernel boundary.
         login = await asyncio.to_thread(
             _sandbox_helper.login_shell,
             argv[0],
@@ -358,10 +374,30 @@ async def _spawn_bash_command(
         )
         env = _sandbox_helper.shell_env(login.env, {}, windows=False)
         argv = [*argv[:-1], login.command(argv[-1])]
-    process = await _sandbox_helper.spawn_shell(
-        argv, cwd=str(config.workspace.cwd), env=env
+    scratch = None
+    if config.command_sandbox is not None:
+        policy = await asyncio.to_thread(config.command_sandbox)
+        argv, env = await prepare_sandboxed_invocation(
+            argv,
+            workspace_roots=config.workspace.roots,
+            cwd=config.workspace.cwd,
+            env=env,
+            policy=policy,
+            creatable_files=creatable_files,
+            use_system_trust_store=config.enable_system_trust_store,
+            client_certificate=config.client_certificate,
+        )
+        scratch = env.get("TMPDIR") if sys.platform == "darwin" else None
+    try:
+        process = await _sandbox_helper.spawn_shell(
+            argv, cwd=str(config.workspace.cwd), env=env
+        )
+    except BaseException:
+        await asyncio.to_thread(cleanup_sandbox_scratch, scratch)
+        raise
+    return SpawnedShell(
+        process=process, output_encoding="utf-8", sandbox_scratch=scratch
     )
-    return SpawnedShell(process=process, output_encoding="utf-8")
 
 
 def _shell_argv(

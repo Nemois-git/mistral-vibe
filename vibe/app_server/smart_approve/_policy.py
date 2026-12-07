@@ -61,6 +61,8 @@ DENY_CONTINUE_HINT = (
 NO_REASON = "Smart approve could not confirm this call is safe."
 RULES_NOTE = "Auto-approved: allowed by your permission rules"
 SESSION_GRANT_NOTE = "Approved earlier this session"
+OS_SANDBOX_NOTE = "Auto-approved: contained by the OS sandbox"
+_SANDBOX_COMMANDS = frozenset({"file_system.bash", "process.start"})
 # Process calls that only observe or revoke processes the Session started under
 # the ``process.start`` gate; the rules clear them by policy.
 _PROCESS_READS = frozenset({"process.output", "process.list", "process.stop"})
@@ -121,6 +123,19 @@ class SmartApprovePolicy:
                 state.start_turn(call.turn_id)
                 pending = self._decide_allowed(state, call, rules)
                 return self._finish(state, call, pending)
+        if (
+            call.tool_id in _SANDBOX_COMMANDS
+            and not rules.explicit_ask
+            and rules.os_sandboxed
+            and not rules.sandbox_network_open
+            and _guarded_reason(call, rules) is None
+        ):
+            async with state.lock:
+                state.start_turn(call.turn_id)
+                state.streak = 0
+                return self._finish(
+                    state, call, _Pending(Allow(OS_SANDBOX_NOTE), classification=None)
+                )
         result = await self._classifier.classify(
             ClassificationRequest(
                 tool_name=call.tool_name,

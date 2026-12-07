@@ -23,6 +23,10 @@ from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderCredentialProvider,
     StaticProviderCredentials,
 )
+from mistralai_vibe_local_harness.vibe._os_sandbox import (
+    CommandSandboxPolicySource,
+    validate_command_sandbox_host,
+)
 from mistralai_vibe_local_harness.vibe._permissions import PermissionResolver
 from mistralai_vibe_local_harness.vibe._sandbox import (
     HelperCrashCount,
@@ -360,6 +364,7 @@ class LocalRuntimeAdapterPorts:
     correlation_id_sink: CorrelationIdSink | None
     request_sent_sink: RequestSentSink | None
     tool_policy: ToolPolicy | None = None
+    command_sandbox: CommandSandboxPolicySource | None = None
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
     model_request_sink: ModelRequestSink | None = None
     sandbox: SandboxAdapter | None = None
@@ -516,6 +521,9 @@ class LocalRuntimeAdapterConfig:
     # Host-bound decision for ``classify`` calls. When set, it decides each call the
     # resolver does not deny, in place of the built-in classifier.
     tool_policy: ToolPolicy | None = None
+    # A host shell command in Smart Approve runs under the OS sandbox this
+    # source describes. None leaves commands unsandboxed for other approval modes.
+    command_sandbox: CommandSandboxPolicySource | None = None
     correlation_id_sink: CorrelationIdSink | None = None
     request_sent_sink: RequestSentSink | None = None
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
@@ -559,6 +567,12 @@ class LocalRuntimeAdapterConfig:
             raise ValueError("subagent_max_concurrent_turns must be positive")
         # ``sandbox`` decides where tools run; the workspace and the process
         # tools have to agree with it.
+        if self.command_sandbox is not None and self.sandbox is not None:
+            raise ValueError(
+                "smart-approve OS sandboxing cannot enforce commands in an external sandbox"
+            )
+        if self.command_sandbox is not None:
+            validate_command_sandbox_host()
         if self.workspace.path_space != self.path_space:
             raise ValueError(
                 f"a {self.path_space} session cannot use a workspace of "
@@ -669,6 +683,7 @@ class LocalRuntimeAdapterConfig:
             completion_metadata=self.completion_metadata,
             permission_resolver=self.permission_resolver,
             tool_policy=self.tool_policy,
+            command_sandbox=self.command_sandbox,
             correlation_id_sink=self.correlation_id_sink,
             request_sent_sink=self.request_sent_sink,
             malformed_tool_calls_sink=self.malformed_tool_calls_sink,
@@ -692,6 +707,7 @@ class LocalRuntimeAdapterConfig:
             completion_metadata=ports.completion_metadata,
             permission_resolver=ports.permission_resolver,
             tool_policy=ports.tool_policy,
+            command_sandbox=ports.command_sandbox,
             correlation_id_sink=ports.correlation_id_sink,
             request_sent_sink=ports.request_sent_sink,
             malformed_tool_calls_sink=ports.malformed_tool_calls_sink,

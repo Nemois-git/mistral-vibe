@@ -40,6 +40,7 @@ from pydantic import BaseModel
 
 from mistralai_vibe_local_harness.protocol import RustRuntimeBuiltinToolName
 from mistralai_vibe_local_harness.vibe import PathSpace, sandbox_path
+from mistralai_vibe_local_harness.vibe._os_sandbox import CommandSandboxPolicy
 from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     PushHold,
@@ -78,7 +79,10 @@ from vibe.core.tools.builtins._shell_command_policy import (
     plain_shell_words,
     runs_gh,
 )
-from vibe.core.tools.builtins._shell_permission_analysis import redirect_writes
+from vibe.core.tools.builtins._shell_permission_analysis import (
+    analyze_shell_command,
+    redirect_writes,
+)
 from vibe.core.tools.builtins._shell_read_allowlist import (
     shell_line_reads_only,
     shell_line_writes_nothing,
@@ -103,9 +107,16 @@ from vibe.core.tools.utils import (
     is_path_within_workdir,
     resolve_tool_path,
     ungranted_paths,
+    with_resolved_path_globs,
 )
 from vibe.observability.logging import logger
-from vibe.permissions import OutsideWorkdirPolicy, RequiredPermission
+from vibe.permissions import (
+    OutsideWorkdirPolicy,
+    PathGrantScope,
+    RequiredPermission,
+    parse_path_grant_pattern,
+    path_grant_reads_only,
+)
 
 # The Rust Runtime's builtin tools and Vibe's tool catalogue are separate
 # namespaces; this is the only overlap the local adapter can currently execute.
@@ -180,6 +191,9 @@ PROCESS_UNGATED_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
 _PROCESS_SESSION_GRANT_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "process.write"
 })
+
+
+_PATH_DENYLIST_TOOLS = frozenset({"read_file", "write_file", "edit", "grep"})
 
 _FILE_WRITE_BUILTINS: frozenset[RustRuntimeBuiltinToolName] = frozenset({
     "file_system.write_file",
@@ -774,6 +788,78 @@ class UnifiedPermissionResolver:
         available = self._available_tools()
         return tuple(sorted(name for name in sources if name in available))
 
+    def command_sandbox_policy(self) -> CommandSandboxPolicy:
+        """The live filesystem and network policy for one Smart Approve command.
+
+        Session grants are read straight from the store; permanent grants come
+        from the config read the permission decision just refreshed. Only the
+        encoded non-read-only path grants widen writes, never shell command
+        patterns. Denylists are collected only from path-oriented tools: the
+        shell tools' denylist entries are command prefixes, not filesystem
+        paths.
+        """
+        config = (
+            self._permission_config.config
+            if self._permission_config is not None
+            else self._config.config
+        )
+        write_patterns: list[str] = []
+        write_files: list[str] = []
+        hidden: list[str] = []
+        for settings in config.tools.values():
+            for key in ("allowlist", "allowlist_extra"):
+                for pattern in settings.get(key, []):
+                    if not isinstance(pattern, str):
+                        continue
+                    parsed = parse_path_grant_pattern(pattern)
+                    if parsed is not None and not path_grant_reads_only(pattern):
+                        if parsed[0] is PathGrantScope.EXACT:
+                            write_files.append(parsed[1])
+                        else:
+                            write_patterns.append(parsed[1])
+        for rule in self._store.rules:
+            if (
+                rule.scope is PermissionScope.OUTSIDE_DIRECTORY
+                and parse_path_grant_pattern(rule.session_pattern) is not None
+                and not path_grant_reads_only(rule.session_pattern)
+            ):
+                parsed = parse_path_grant_pattern(rule.session_pattern)
+                if parsed is not None:
+                    if parsed[0] is PathGrantScope.EXACT:
+                        write_files.append(parsed[1])
+                    else:
+                        write_patterns.append(parsed[1])
+        for tool_name in _PATH_DENYLIST_TOOLS:
+            settings = config.tools.get(tool_name, {})
+            hidden.extend(
+                with_resolved_path_globs(
+                    pattern
+                    for pattern in settings.get("denylist", [])
+                    if isinstance(pattern, str)
+                )
+            )
+        proxy_url = next(
+            (
+                os.environ[name]
+                for name in (
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                )
+                if os.environ.get(name)
+            ),
+            None,
+        )
+        return CommandSandboxPolicy(
+            writable_paths=tuple(dict.fromkeys(write_patterns)),
+            writable_files=tuple(dict.fromkeys(write_files)),
+            hidden_patterns=tuple(dict.fromkeys(hidden)),
+            proxy_url=proxy_url,
+        )
+
     async def resolve(
         self, builtin: str, arguments: Mapping[str, Any]
     ) -> PermissionOutcome:
@@ -843,6 +929,8 @@ class UnifiedPermissionResolver:
             if isinstance(command, str)
             else None,
             powershell=self._uses_powershell,
+            explicit_ask=outcome.explicit_ask
+            or self._explicitly_asked_shell_command(builtin, command),
         )
 
     async def _decide(  # noqa: PLR0911 - explicit deny/ask/allow ladder
@@ -1039,6 +1127,31 @@ class UnifiedPermissionResolver:
             sensitive_patterns=self._sensitive_file_patterns(builtin),
         )
 
+    def _explicitly_asked_shell_command(self, builtin: str, command: object) -> bool:
+        """Whether a shell's sensitive command rule claims this line.
+
+        This deliberately tracks the shell tools' own first-token sensitive
+        command rule rather than every permission scope: ordinary command
+        grants may be satisfied by the sandbox-backed automatic path, while an
+        explicit sensitive command (``sudo`` by default) still receives semantic
+        review.
+        """
+        if self._uses_powershell or not isinstance(command, str):
+            return False
+        try:
+            parts = analyze_shell_command(command).command_parts
+        except ValueError:
+            return True
+        for name in self.vibe_tool_names(builtin):
+            config = self._tools.get_tool_config(name)
+            if not isinstance(config, BashToolConfig):
+                continue
+            for part in parts:
+                tokens = part.split()
+                if tokens and tokens[0] in config.sensitive_patterns:
+                    return True
+        return False
+
     def _shell_cwd(self, builtin: str, arguments: Mapping[str, Any]) -> Path | None:
         """Where a shell call runs: its tool's directory, moved by a start's
         ``cwd``; ``None`` when no tool says.
@@ -1205,7 +1318,11 @@ class UnifiedPermissionResolver:
         if not arguments.get("env"):
             cwd = arguments.get("cwd")
             if not isinstance(cwd, str):
-                return PermissionOutcome(decision="ask") if cwd else None
+                return (
+                    PermissionOutcome(decision="ask", explicit_ask=True)
+                    if cwd
+                    else None
+                )
             for name in self.vibe_tool_names(builtin):
                 try:
                     tool = self._tools.get(name)
@@ -1228,7 +1345,7 @@ class UnifiedPermissionResolver:
                 return PermissionOutcome(decision="deny", reason=context.reason)
             if refusal := self._start_cwd_refusal(name, arguments.get("cwd")):
                 return PermissionOutcome(decision="deny", reason=refusal.reason)
-        return PermissionOutcome(decision="ask")
+        return PermissionOutcome(decision="ask", explicit_ask=True)
 
     def move_to(self, cwd: Path, workspace_roots: Sequence[Path]) -> None:
         self._tools.move_to(cwd, workspace_roots)

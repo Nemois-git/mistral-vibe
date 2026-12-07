@@ -1343,6 +1343,19 @@ async def test_a_configured_ask_asks_even_for_a_trusted_folder(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+async def test_a_sensitive_shell_command_is_marked_for_semantic_review(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path)
+
+    outcome = await resolver.resolve("file_system.bash", {"command": "sudo ls"})
+
+    assert outcome.decision == "ask"
+    assert outcome.explicit_ask
+
+
+@pytest.mark.asyncio
 async def test_a_background_start_asks_scoped_to_the_command_it_would_run(
     tmp_path: Path,
 ) -> None:
@@ -1393,8 +1406,10 @@ async def test_a_start_with_env_or_a_working_directory_never_auto_allows(
     # Assert
     assert plain.decision == "allow"
     assert with_env.decision == "ask"
+    assert with_env.explicit_ask
     assert with_env.required_permissions == ()
     assert with_cwd.decision == "ask"
+    assert with_cwd.explicit_ask
     assert with_cwd.required_permissions == ()
 
 
@@ -1423,6 +1438,7 @@ async def test_a_start_from_the_tools_own_working_directory_stays_plain(
     # Assert
     assert own_cwd.decision == "allow"
     assert elsewhere.decision == "ask"
+    assert elsewhere.explicit_ask
     assert elsewhere.required_permissions == ()
 
 

@@ -97,6 +97,10 @@ class PermissionOutcome:
     push_hold: PushHold | None = None
     """A git push in this shell call that is asked about even when allowed."""
 
+    explicit_ask: bool = False
+    """Whether a host rule, such as a sensitive command pattern, needs semantic
+    review rather than sandbox-backed automatic approval."""
+
     allow_source: Literal["rule", "session_grant"] | None = None
     """What cleared an ``allow``: a configured rule, or an answer given earlier
     in the session. Reported to analytics only; it never changes the decision."""

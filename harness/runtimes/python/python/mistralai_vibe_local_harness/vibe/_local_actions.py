@@ -151,6 +151,7 @@ from mistralai_vibe_local_harness.vibe._tool_policy import (
     ToolPolicyRules,
     ToolPolicySettlement,
     call_key,
+    sandboxed_command_auto_allows,
 )
 
 logger = logging.getLogger(__name__)
@@ -283,7 +284,9 @@ type PromptSource = Literal[
     "plain_ask",
     "hook",
 ]
-type AutoRunReason = Literal["allowlist", "session_grant_matched", "classifier_allow"]
+type AutoRunReason = Literal[
+    "allowlist", "session_grant_matched", "classifier_allow", "os_sandbox_allow"
+]
 type ApprovalReason = (
     PromptSource
     | AutoRunReason
@@ -799,6 +802,7 @@ class _LocalActionState:
         # gate and run as concurrent tasks, so one shared slot would let one
         # gate erase what another had already been approved for.
         self._resolved_authorized_paths: dict[str, Path] = {}
+        self._resolved_shell_write_paths: dict[str, tuple[Path, ...]] = {}
         # One gate prompt at a time, and how many prompts of any kind have
         # ended, so a call that waited behind one knows its permissions may
         # have changed. See ``_gate_tool_call``.
@@ -984,7 +988,12 @@ class _LocalActionState:
         if resolver is None:
             return ALWAYS_ASK
         try:
-            return await resolver(gated_tool_name(action), action.call.arguments)
+            outcome = await resolver(gated_tool_name(action), action.call.arguments)
+            if gated_tool_name(action) in _SHELL_COMMAND_TOOLS:
+                self._resolved_shell_write_paths[action.action_id] = (
+                    outcome.shell_write_paths
+                )
+            return outcome
         except Exception:  # a broken resolver must still prompt
             logger.warning(
                 "Permission resolver failed for %s; falling back to asking",
@@ -998,14 +1007,19 @@ class _LocalActionState:
 
     async def gate_process_call(
         self, action: RustRuntimeBuiltinToolCallAction
-    ) -> RustEvent | None:
+    ) -> tuple[RustEvent | None, tuple[Path, ...]]:
         """Gate one process call exactly as ``execute`` gates other builtins.
 
         The Runtime dispatches process actions on its own durable path, so they
         never reach ``execute``; this is that same gate for this path.
         """
-        return await self._gate_tool_call(
+        event = await self._gate_tool_call(
             action, self._config.tool_modes.get(action.call.name, "allow")
+        )
+        return event, tuple(
+            path
+            for path in self._resolved_shell_write_paths.get(action.action_id, ())
+            if self._outside_writable_roots((path,)) is not None
         )
 
     def bind_notice_sink(self, sink: PublicHistoryEntrySink) -> None:
@@ -1240,6 +1254,13 @@ class _LocalActionState:
                         timeout_advice=process_tools_timeout_advice(
                             background_processes=self._runs_background_processes(),
                             command_environment=self._config.command_environment,
+                        ),
+                        creatable_files=tuple(
+                            path
+                            for path in self._resolved_shell_write_paths.pop(
+                                action.action_id, ()
+                            )
+                            if self._outside_writable_roots((path,)) is not None
                         ),
                     ),
                     action.action_id,
@@ -1925,6 +1946,7 @@ class _LocalActionState:
         calls it covers instead of prompting for each of them.
         """
         self._resolved_authorized_paths.pop(action.action_id, None)
+        self._resolved_shell_write_paths.pop(action.action_id, None)
         mode = approval_mode(mode, bypass_approval=self._config.bypass_approval)
         if mode != "ask":
             return await self._apply_approval_mode(action, mode, None)
@@ -2036,6 +2058,74 @@ class _LocalActionState:
                 )
                 return None
 
+    async def _command_sandbox_facts(
+        self, tool_name: str
+    ) -> tuple[bool, bool, object | None]:
+        """Whether this shell command will be OS-sandboxed, whether its network is open, and the source those facts came from."""
+        source = self._config.command_sandbox
+        if (
+            tool_name not in _SHELL_COMMAND_TOOLS
+            or source is None
+            or self._config.command_environment != "unix"
+        ):
+            return False, False, None
+        try:
+            policy = await asyncio.to_thread(source)
+        except Exception:
+            logger.warning(
+                "Smart approve sandbox policy failed; treating network as open",
+                exc_info=True,
+            )
+            return True, True, source
+        return True, policy.proxy_url is not None, source
+
+    def _allow_session_grant(
+        self, action: GatedToolAction, tool_name: str, *, exact_grant: bool
+    ) -> None:
+        self._publish_gate(
+            action,
+            "session_grant_matched",
+            grant_scope_kind="exact_call" if exact_grant else "tool",
+        )
+        self._emit_classification(
+            action,
+            tool_name=tool_name,
+            verdict="allow",
+            tier=ClassificationTier.SESSION,
+            reason="",
+            outcome=_AUTO_APPROVED,
+        )
+        self._record_approval_meta(action.action_id, "execute", "always", "smart")
+        self._smart_proceed(action.action_id, "Approved earlier this session")
+
+    def _auto_allow_sandboxed(
+        self,
+        action: GatedToolAction,
+        tool_name: str,
+        guarded: str | None,
+        explicit_ask: bool,
+        sandbox_facts: tuple[bool, bool, object | None],
+    ) -> bool:
+        sandboxed, sandbox_network_open, source = sandbox_facts
+        if (
+            self._config.command_sandbox is not source
+            or self._config.command_environment != "unix"
+        ):
+            return False
+        if guarded is not None or not sandboxed_command_auto_allows(
+            tool_name,
+            explicit_ask=explicit_ask,
+            os_sandboxed=sandboxed,
+            sandbox_network_open=sandbox_network_open,
+        ):
+            return False
+        self._publish_gate(action, "os_sandbox_allow")
+        self._record_approval_meta(action.action_id, "execute", "always", "smart")
+        self._smart_proceed(
+            action.action_id, "Auto-approved: contained by the OS sandbox"
+        )
+        return True
+
     async def _classify_gate(self, action: GatedToolAction) -> RustEvent | None:  # noqa: PLR0911 - one return per gate verdict
         """Gate a builtin or provided call through the smart-approve risk classifier.
 
@@ -2080,8 +2170,17 @@ class _LocalActionState:
             )
         tool_name = gated_tool_name(action)
         guard = self._guard(tool_name, action.call.arguments, outcome)
+        sandbox_facts = await self._command_sandbox_facts(tool_name)
         if (policy := self._config.tool_policy) is not None:
-            return await self._policy_gate(action, policy, outcome, guard)
+            return await self._policy_gate(
+                action,
+                policy,
+                outcome,
+                guard,
+                os_sandboxed=sandbox_facts[0],
+                sandbox_network_open=sandbox_facts[1],
+                sandbox_source=sandbox_facts[2],
+            )
         if outcome.decision == "allow" and guard is not None:
             return await self._guarded_allow(action, outcome, guard)
         guarded = guard.reason if guard is not None else None
@@ -2113,21 +2212,14 @@ class _LocalActionState:
 
         exact_grant = self._remembers_call(outcome, guard)
         if exact_grant or self._remembers_tool(action, outcome, guard):
-            self._publish_gate(
-                action,
-                "session_grant_matched",
-                grant_scope_kind="exact_call" if exact_grant else "tool",
+            self._allow_session_grant(
+                action, request.tool_name, exact_grant=exact_grant
             )
-            self._emit_classification(
-                action,
-                tool_name=request.tool_name,
-                verdict="allow",
-                tier=ClassificationTier.SESSION,
-                reason="",
-                outcome=_AUTO_APPROVED,
-            )
-            self._record_approval_meta(action.action_id, "execute", "always", "smart")
-            self._smart_proceed(action.action_id, "Approved earlier this session")
+            return None
+
+        if self._auto_allow_sandboxed(
+            action, tool_name, guarded, outcome.explicit_ask, sandbox_facts
+        ):
             return None
 
         result = await classify_tool_call(
@@ -2438,6 +2530,10 @@ class _LocalActionState:
         policy: ToolPolicy,
         outcome: PermissionOutcome,
         guard: _Guard | None,
+        *,
+        os_sandboxed: bool,
+        sandbox_network_open: bool,
+        sandbox_source: object | None,
     ) -> RustEvent | None:
         """Let the Host's ``tool_policy`` decide a ``classify`` call.
 
@@ -2475,6 +2571,9 @@ class _LocalActionState:
             secret_dump=outcome.secret_dump,
             powershell=outcome.powershell,
             push_hold=outcome.push_hold,
+            explicit_ask=outcome.explicit_ask,
+            os_sandboxed=os_sandboxed,
+            sandbox_network_open=sandbox_network_open,
         )
         call = ToolPolicyCall(
             session_id=self._session_id,
@@ -2485,6 +2584,12 @@ class _LocalActionState:
             can_ask_user=self._request_approval is not None,
         )
         decision, failed = await self._policy_decision(policy, call, rules)
+        sandbox_auto = sandboxed_command_auto_allows(
+            tool_name,
+            explicit_ask=outcome.explicit_ask,
+            os_sandboxed=os_sandboxed,
+            sandbox_network_open=sandbox_network_open,
+        )
         if guard is not None and (
             isinstance(decision, ToolPolicyAskUser)
             or (isinstance(decision, ToolPolicyAllow) and not granted)
@@ -2511,6 +2616,8 @@ class _LocalActionState:
                     )
                 elif outcome.decision == "allow":
                     self._publish_host_allow(action, outcome)
+                elif sandbox_auto:
+                    self._publish_gate(action, "os_sandbox_allow")
                 else:
                     self._publish_gate(action, "classifier_allow")
                 self._record_approval_meta(
@@ -2524,6 +2631,19 @@ class _LocalActionState:
                     action,
                     ToolPolicySettlement("allowed", "policy", None),
                 )
+                if sandbox_auto and (
+                    self._config.command_sandbox is not sandbox_source
+                    or self._config.command_environment != "unix"
+                ):
+                    self._resolved_authorized_paths.pop(action.action_id, None)
+                    return _failed_tool_action(
+                        action,
+                        code="tool_denied",
+                        message=(
+                            "The command sandbox configuration changed while this "
+                            "call was approved; retry the command"
+                        ),
+                    )
                 return None
             case ToolPolicyDeny(reason=reason):
                 self._publish_gate(action, "classifier_deny")
